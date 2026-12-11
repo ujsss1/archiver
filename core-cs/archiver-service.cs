@@ -187,11 +187,7 @@ static IResult Error(int status, string code, string message) =>
 static string JsonError(string code, string message) =>
     JsonSerializer.Serialize(new { error = new { code, message } });
 
-// =====================================================================
-// Веб-страница: две кнопки, размеры, коэффициент, время, текст ошибки.
-// =====================================================================
-
-// Страница — константа в классе: локальную константу нельзя использовать выше её объявления (ошибка CS0841)
+// Интерфейс поставляется вместе с сервисом, чтобы страница и API работали на одном адресе.
 static class Page
 {
     public const string Html = """
@@ -200,101 +196,373 @@ static class Page
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Archiver — собственный архиватор</title>
+<title>Archiver — архиватор файлов</title>
 <style>
-  :root { color-scheme: dark; }
-  body { font-family: system-ui, sans-serif; background:#0b1220; color:#e6ecf5; margin:0; }
-  .wrap { max-width: 720px; margin: 0 auto; padding: 32px 20px 60px; }
-  h1 { font-size: 28px; margin: 0 0 4px; }
-  .sub { color:#9fb0c9; margin-bottom: 28px; }
-  .card { background:#111a2e; border:1px solid #23324f; border-radius: 14px; padding: 20px; margin-bottom: 16px; }
-  .row { display:flex; gap: 12px; align-items:center; flex-wrap: wrap; }
-  button { background:#3b82f6; color:#fff; border:0; border-radius: 10px; padding: 10px 18px; font-size: 15px; cursor:pointer; }
-  button:disabled { opacity:.5; cursor: default; }
-  .stats { margin-top: 12px; color:#c8d4e6; font-size: 14px; line-height: 1.6; }
-  .err { color:#ff8080; margin-top: 12px; white-space: pre-wrap; }
-  input[type=file] { color:#c8d4e6; }
+  :root {
+    color-scheme: light;
+    font: 100%/1.5 "Inter", "Segoe UI", sans-serif;
+    color: #17213a;
+    background: #f5f7fb;
+    --accent: #234fd2;
+    --muted: #52617a;
+    --line: #e0e6f0;
+    --soft: #edf2ff;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; min-height: 100vh; }
+  button, input { font: inherit; }
+  button, a { -webkit-tap-highlight-color: transparent; }
+  :focus-visible { outline: 3px solid #496fe0; outline-offset: 3px; }
+  .shell { width: min(calc(100% - 48px), 960px); margin-inline: auto; }
+  .top { border-bottom: 1px solid var(--line); background: #fff; }
+  .brand { display: flex; align-items: center; gap: .65rem; min-height: 65px; font-size: 1.13rem; font-weight: 750; letter-spacing: -.025em; }
+  .brand-mark { display: grid; place-items: center; width: 31px; height: 31px; border-radius: 9px; color: white; background: var(--accent); }
+  .brand-mark::after { content: ""; width: 14px; height: 13px; border: 2px solid currentColor; border-radius: 3px; box-shadow: inset 0 3px currentColor; }
+  main.shell { padding-block: clamp(2.4rem, 6vw, 4.5rem) 4rem; }
+  .intro { margin-bottom: 1.85rem; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(2.2rem, 6vw, 3.65rem); line-height: 1.06; letter-spacing: -.06em; font-weight: 750; }
+  .intro p { margin-top: .75rem; color: var(--muted); font-size: 1.05rem; }
+  .card { background: white; border: 1px solid var(--line); border-radius: 21px; box-shadow: 0 8px 26px #16254a0a; }
+  .workspace { padding: clamp(1rem, 3.4vw, 1.65rem); }
+  .modes { display: inline-flex; gap: 4px; padding: 4px; border: 1px solid #e8ecf4; background: #f2f5fa; border-radius: 12px; }
+  .mode { min-height: 42px; padding: .45rem .95rem; border: 1px solid transparent; border-radius: 9px; color: var(--muted); background: transparent; font-weight: 650; }
+  .mode[aria-pressed="true"] { border-color: var(--line); color: #183ba7; background: white; box-shadow: 0 1px 3px #16254a0d; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: .58; }
+  .drop-area { display: grid; justify-items: center; place-content: center; gap: .45rem; min-height: 262px; margin-top: 1.2rem; padding: 1.25rem; text-align: center; border: 1.5px dashed #a4b8e4; border-radius: 15px; background: #f7f9ff; }
+  .drop-area.dragging { border-color: var(--accent); background: #e9f0ff; }
+  .file-mark { display: grid; place-items: center; width: 47px; height: 47px; margin-bottom: .28rem; border-radius: 13px; color: var(--accent); background: #e7eeff; }
+  .file-mark::before { content: ""; width: 16px; height: 21px; border: 2px solid currentColor; border-radius: 3px; background: linear-gradient(currentColor, currentColor) center 7px / 7px 2px no-repeat, linear-gradient(currentColor, currentColor) center 12px / 7px 2px no-repeat; }
+  .drop-area h2 { font-size: 1.2rem; letter-spacing: -.024em; }
+  .drop-area p, .status, details p { color: var(--muted); font-size: .9rem; }
+  .button { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: .55rem 1rem; border: 1px solid transparent; border-radius: 10px; font-weight: 700; font-size: .93rem; text-decoration: none; }
+  .pick { margin-top: .4rem; background: white; color: #1c3ba1; border-color: #b7c7ed; }
+  .pick:hover:not(:disabled) { background: var(--soft); }
+  .primary { background: var(--accent); color: white; }
+  .primary:hover:not(:disabled) { background: #1b40b2; }
+  .actions { display: flex; gap: 1rem; align-items: center; justify-content: space-between; margin-top: 1rem; }
+  .status { min-width: 0; overflow-wrap: anywhere; }
+  details { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .85rem; }
+  summary { width: fit-content; color: var(--muted); cursor: pointer; font-size: .9rem; }
+  details label { display: block; margin: .65rem 0 .25rem; font-size: .9rem; font-weight: 650; }
+  details input { width: min(100%, 24rem); padding: .5rem .7rem; border: 1px solid #aebbd2; border-radius: 8px; }
+  details p { margin-top: .45rem; }
+  .queue { margin-top: 1.25rem; overflow: hidden; }
+  .queue-head { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: 1rem 1.2rem; }
+  .queue-head h2 { font-size: 1.12rem; }
+  .text-button { padding: .3rem .5rem; border: none; border-radius: 6px; background: transparent; color: #394d74; font-size: .9rem; }
+  .text-button:hover:not(:disabled) { background: #edf2fb; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; min-width: 710px; border-collapse: collapse; text-align: left; }
+  th, td { padding: .78rem .75rem; border-top: 1px solid var(--line); font-size: .9rem; }
+  th:first-child, td:first-child { padding-left: 1.2rem; }
+  th { background: #f8faff; color: #455677; font-weight: 650; white-space: nowrap; }
+  td { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .filename { min-width: 9rem; max-width: 15rem; overflow-wrap: anywhere; white-space: normal; font-weight: 650; }
+  .row-status { min-width: 7rem; max-width: 13rem; white-space: normal; color: var(--muted); }
+  .row-status[data-state="working"] { color: #1a44bd; }
+  .row-status[data-state="done"] { color: #116447; }
+  .row-status[data-state="error"] { color: #a3243a; }
+  .download { color: #1841b9; font-weight: 650; text-underline-offset: .2em; }
+  .totals { display: flex; flex-wrap: wrap; gap: .4rem 1.3rem; padding: .85rem 1.2rem; border-top: 1px solid var(--line); background: #f8faff; font-size: .9rem; color: var(--muted); }
+  .totals strong { color: #17213a; }
+  @media (max-width: 520px) {
+    .shell { width: calc(100% - 32px); }
+    .modes { display: flex; }
+    .mode { flex: 1; padding-inline: .5rem; }
+    .actions { align-items: stretch; flex-direction: column; gap: .65rem; }
+    .drop-area { min-height: 225px; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .button, .drop-area { transition: background-color .15s, border-color .15s; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>Archiver</h1>
-  <p class="sub">Собственный архиватор без потерь. Файлы не сохраняются на диск — только память запроса.</p>
-
-  <div class="card">
-    <h2>Сжать</h2>
-    <div class="row">
-      <input type="file" id="fileC">
-      <button id="btnC">Сжать</button>
-    </div>
-    <div class="stats" id="statC"></div>
-    <div class="err" id="errC"></div>
+<header class="top">
+  <div class="shell brand"><span class="brand-mark" aria-hidden="true"></span>Archiver</div>
+</header>
+<main class="shell">
+  <div class="intro">
+    <h1>Архиватор файлов</h1>
+    <p>Сжимайте файлы без потерь и восстанавливайте их из архивов .arc.</p>
   </div>
 
-  <div class="card">
-    <h2>Распаковать</h2>
-    <div class="row">
-      <input type="file" id="fileD">
-      <button id="btnD">Распаковать</button>
+  <section class="workspace card" aria-label="Обработка файлов">
+    <div class="modes" role="group" aria-label="Режим обработки">
+      <button type="button" class="mode" data-mode="compress" aria-pressed="true">Сжатие</button>
+      <button type="button" class="mode" data-mode="decompress" aria-pressed="false">Распаковка</button>
     </div>
-    <div class="stats" id="statD"></div>
-    <div class="err" id="errD"></div>
-  </div>
-</div>
+
+    <div id="drop-area" class="drop-area">
+      <span class="file-mark" aria-hidden="true"></span>
+      <h2 id="drop-title">Перетащите файлы сюда</h2>
+      <p id="drop-hint">Один или несколько файлов</p>
+      <input id="file-input" type="file" multiple hidden>
+      <button type="button" id="pick" class="button pick">Выбрать файлы</button>
+    </div>
+
+    <div class="actions">
+      <p id="status" class="status" role="status">Файлы ещё не выбраны</p>
+      <button type="button" id="run" class="button primary" disabled>Сжать файлы</button>
+    </div>
+
+    <details id="access" hidden>
+      <summary>Доступ к сервису</summary>
+      <label for="token">Токен доступа</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false">
+      <p>Введите токен и запустите обработку ещё раз.</p>
+    </details>
+  </section>
+
+  <section id="queue" class="queue card" aria-labelledby="queue-title" hidden>
+    <div class="queue-head">
+      <h2 id="queue-title">Файлы</h2>
+      <button type="button" id="clear" class="text-button">Очистить список</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th scope="col">Файл</th><th scope="col">Вход</th><th scope="col">Результат</th><th scope="col">Коэф.</th><th scope="col">Время</th><th scope="col">Статус</th><th scope="col">Скачивание</th></tr>
+        </thead>
+        <tbody id="results"></tbody>
+      </table>
+    </div>
+    <div id="totals" class="totals" hidden>
+      <span>Готово <strong id="total-count"></strong></span>
+      <span>Вход <strong id="total-input"></strong></span>
+      <span>Результат <strong id="total-output"></strong></span>
+      <span>Общий коэффициент <strong id="total-ratio"></strong></span>
+    </div>
+  </section>
+</main>
 
 <script>
-function fmt(n) {
-  if (n < 1024) return n + " Б";
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " КБ";
-  return (n / 1048576).toFixed(2) + " МБ";
+const modes = {
+  compress: { endpoint: "/v1/compress", action: "Сжать файлы", hint: "Один или несколько файлов" },
+  decompress: { endpoint: "/v1/decompress", action: "Распаковать файлы", hint: "Один или несколько архивов .arc" }
+};
+const queues = { compress: [], decompress: [] };
+let mode = "compress";
+let running = false;
+let dragDepth = 0;
+
+const dropArea = document.getElementById("drop-area");
+const dropHint = document.getElementById("drop-hint");
+const fileInput = document.getElementById("file-input");
+const pickButton = document.getElementById("pick");
+const runButton = document.getElementById("run");
+const clearButton = document.getElementById("clear");
+const queue = document.getElementById("queue");
+const results = document.getElementById("results");
+const totals = document.getElementById("totals");
+const status = document.getElementById("status");
+const access = document.getElementById("access");
+const tokenInput = document.getElementById("token");
+const modeButtons = document.querySelectorAll(".mode");
+const sizeFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const ratioFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
+
+function formatSize(bytes) {
+  if (bytes < 1024) return sizeFormat.format(bytes) + " Б";
+  if (bytes < 1024 ** 2) return sizeFormat.format(bytes / 1024) + " КБ";
+  return sizeFormat.format(bytes / 1024 ** 2) + " МБ";
 }
 
-async function send(file, url, btn, stat, err, addSuffix, stripArc) {
-  err.textContent = "";
-  stat.textContent = "";
-  if (!file) { err.textContent = "Выберите файл."; return; }
-  btn.disabled = true;
-  const t0 = performance.now();
+function formatRatio(inputSize, outputSize) {
+  const original = mode === "compress" ? inputSize : outputSize;
+  const archive = mode === "compress" ? outputSize : inputSize;
+  return archive === 0 ? "—" : ratioFormat.format(original / archive) + "×";
+}
+
+function downloadName(name) {
+  if (mode === "compress") return name + ".arc";
+  return name.length > 4 && /\.arc$/i.test(name)
+    ? name.slice(0, -4)
+    : name + ".restored";
+}
+
+function addCell(row, value, className) {
+  const cell = row.insertCell();
+  cell.textContent = value;
+  if (className) cell.className = className;
+  return cell;
+}
+
+function render() {
+  const entries = queues[mode];
+  const completed = entries.filter(entry => entry.state === "done");
+  const inputSize = completed.reduce((sum, entry) => sum + entry.file.size, 0);
+  const outputSize = completed.reduce((sum, entry) => sum + entry.resultSize, 0);
+  const canRun = entries.some(entry => entry.state === "pending" || entry.state === "error");
+  const stateText = { pending: "В очереди", working: "Обработка…", done: "Готово" };
+
+  queue.hidden = entries.length === 0;
+  pickButton.disabled = running;
+  clearButton.disabled = running;
+  runButton.disabled = running || !canRun;
+  runButton.textContent = modes[mode].action;
+  dropHint.textContent = modes[mode].hint;
+  modeButtons.forEach(button => {
+    button.disabled = running;
+    button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
+  });
+
+  // Имена файлов и сообщения сервера вставляются как текст.
+  results.replaceChildren();
+  for (const entry of entries) {
+    const row = results.insertRow();
+    addCell(row, entry.file.name, "filename");
+    addCell(row, formatSize(entry.file.size));
+    addCell(row, entry.resultSize === undefined ? "—" : formatSize(entry.resultSize));
+    addCell(row, entry.resultSize === undefined ? "—" : formatRatio(entry.file.size, entry.resultSize));
+    addCell(row, entry.duration === undefined ? "—" : entry.duration + " мс");
+    const stateCell = addCell(row, entry.error || stateText[entry.state], "row-status");
+    stateCell.dataset.state = entry.state;
+    const action = addCell(row, "—");
+    if (entry.url) {
+      const link = document.createElement("a");
+      link.className = "download";
+      link.href = entry.url;
+      link.download = downloadName(entry.file.name);
+      link.textContent = "Скачать";
+      link.setAttribute("aria-label", "Скачать " + link.download);
+      action.replaceChildren(link);
+    }
+  }
+
+  totals.hidden = completed.length === 0;
+  document.getElementById("total-count").textContent = completed.length + " из " + entries.length;
+  document.getElementById("total-input").textContent = formatSize(inputSize);
+  document.getElementById("total-output").textContent = formatSize(outputSize);
+  document.getElementById("total-ratio").textContent = formatRatio(inputSize, outputSize);
+}
+
+function showQueueSize() {
+  const count = queues[mode].length;
+  status.textContent = count ? "В списке: " + count : "Файлы ещё не выбраны";
+}
+
+function addFiles(files) {
+  if (running) return;
+  for (const file of files) queues[mode].push({ file, state: "pending" });
+  showQueueSize();
+  render();
+}
+
+async function processFile(entry) {
+  entry.state = "working";
+  entry.error = "";
+  render();
+
+  const started = performance.now();
   try {
-    const res = await fetch(url, { method: "POST", body: file });
-    if (!res.ok) {
-      let msg = "Ошибка " + res.status;
-      try {
-        const j = await res.json();
-        if (j && j.error && j.error.message) msg = j.error.message;
-      } catch (e) {}
-      err.textContent = msg;
+    const headers = { "Content-Type": "application/octet-stream" };
+    const token = tokenInput.value.trim();
+    if (token) headers.Authorization = "Bearer " + token;
+
+    // Каждый файл передаётся отдельным запросом с исходными байтами.
+    const response = await fetch(modes[mode].endpoint, {
+      method: "POST",
+      headers,
+      body: entry.file
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      if (response.status === 401) {
+        access.hidden = false;
+        access.open = true;
+        entry.error = "Требуется действующий токен";
+      } else {
+        entry.error = payload?.error?.message || "Ошибка сервера (" + response.status + ")";
+      }
+      entry.state = "error";
       return;
     }
-    const blob = await res.blob();
-    const ms = Math.round(performance.now() - t0);
-    let name = file.name;
-    if (stripArc && name.endsWith(".arc")) name = name.slice(0, -4);
-    else if (addSuffix) name += addSuffix;
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = name;
-    a.click();
-    URL.revokeObjectURL(a.href);
-    const ratio = file.size > 0 ? (blob.size / file.size) : 1;
-    stat.textContent = "Было: " + fmt(file.size) + " → стало: " + fmt(blob.size) +
-      " · коэффициент: " + ratio.toFixed(3) + " · время: " + ms + " мс";
-  } catch (e) {
-    err.textContent = "Не удалось связаться с сервисом: " + e;
+
+    const blob = await response.blob();
+    entry.resultSize = blob.size;
+    entry.url = URL.createObjectURL(blob);
+    entry.state = "done";
+  } catch {
+    entry.error = "Не удалось получить ответ сервиса";
+    entry.state = "error";
   } finally {
-    btn.disabled = false;
+    entry.duration = Math.round(performance.now() - started);
+    render();
   }
 }
 
-document.getElementById("btnC").onclick = () =>
-  send(document.getElementById("fileC").files[0], "/v1/compress",
-    document.getElementById("btnC"), document.getElementById("statC"),
-    document.getElementById("errC"), ".arc", false);
+async function runQueue() {
+  const pending = queues[mode].filter(entry => entry.state === "pending" || entry.state === "error");
+  if (running || pending.length === 0) return;
+  running = true;
+  tokenInput.disabled = true;
 
-document.getElementById("btnD").onclick = () =>
-  send(document.getElementById("fileD").files[0], "/v1/decompress",
-    document.getElementById("btnD"), document.getElementById("statD"),
-    document.getElementById("errD"), "", true);
+  let failed = 0;
+  try {
+    for (const [index, entry] of pending.entries()) {
+      status.textContent = "Обработка: " + (index + 1) + " из " + pending.length;
+      await processFile(entry);
+      if (entry.state === "error") failed++;
+    }
+    status.textContent = "Готово: " + (pending.length - failed) + " из " + pending.length
+      + (failed ? ". Ошибок: " + failed : "");
+  } finally {
+    running = false;
+    tokenInput.disabled = false;
+    render();
+  }
+}
+
+modeButtons.forEach(button => {
+  button.addEventListener("click", () => {
+    if (running) return;
+    mode = button.dataset.mode;
+    showQueueSize();
+    render();
+  });
+});
+
+pickButton.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => {
+  addFiles(fileInput.files);
+  fileInput.value = "";
+});
+clearButton.addEventListener("click", () => {
+  for (const entry of queues[mode]) {
+    if (entry.url) URL.revokeObjectURL(entry.url);
+  }
+  queues[mode] = [];
+  showQueueSize();
+  render();
+});
+runButton.addEventListener("click", runQueue);
+
+dropArea.addEventListener("dragenter", event => {
+  event.preventDefault();
+  if (!running && event.dataTransfer.types.includes("Files")) {
+    dragDepth++;
+    dropArea.classList.add("dragging");
+  }
+});
+dropArea.addEventListener("dragover", event => {
+  event.preventDefault();
+  event.dataTransfer.dropEffect = running ? "none" : "copy";
+});
+dropArea.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropArea.classList.remove("dragging");
+});
+dropArea.addEventListener("drop", event => {
+  event.preventDefault();
+  dragDepth = 0;
+  dropArea.classList.remove("dragging");
+  addFiles(event.dataTransfer.files);
+});
+render();
 </script>
 </body>
 </html>
