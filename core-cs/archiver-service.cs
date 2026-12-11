@@ -252,6 +252,8 @@ static class Page
   .queue { margin-top: 1.25rem; overflow: hidden; }
   .queue-head { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: 1rem 1.2rem; }
   .queue-head h2 { font-size: 1.12rem; }
+  .queue-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: .35rem; }
+  .zip-status { padding: .6rem 1.2rem; color: var(--muted); font-size: .9rem; }
   .text-button { padding: .3rem .5rem; border: none; border-radius: 6px; background: transparent; color: #394d74; font-size: .9rem; }
   .text-button:hover:not(:disabled) { background: #edf2fb; }
   .table-wrap { overflow-x: auto; }
@@ -320,8 +322,12 @@ static class Page
   <section id="queue" class="queue card" aria-labelledby="queue-title" hidden>
     <div class="queue-head">
       <h2 id="queue-title">Файлы</h2>
-      <button type="button" id="clear" class="text-button">Очистить список</button>
+      <div class="queue-actions">
+        <button type="button" id="download-all" class="button pick" hidden>Скачать всё</button>
+        <button type="button" id="clear" class="text-button">Очистить список</button>
+      </div>
     </div>
+    <p id="zip-status" class="zip-status" role="status" hidden></p>
     <div class="table-wrap">
       <table>
         <thead>
@@ -347,6 +353,7 @@ const modes = {
 const queues = { compress: [], decompress: [] };
 let mode = "compress";
 let running = false;
+let packing = false;
 let dragDepth = 0;
 
 const dropArea = document.getElementById("drop-area");
@@ -355,6 +362,8 @@ const fileInput = document.getElementById("file-input");
 const pickButton = document.getElementById("pick");
 const runButton = document.getElementById("run");
 const clearButton = document.getElementById("clear");
+const downloadAllButton = document.getElementById("download-all");
+const zipStatus = document.getElementById("zip-status");
 const queue = document.getElementById("queue");
 const results = document.getElementById("results");
 const totals = document.getElementById("totals");
@@ -384,6 +393,112 @@ function downloadName(name) {
     : name + ".restored";
 }
 
+// ZIP хранит готовые результаты без повторного сжатия, CRC-32 проверяет целостность.
+const zipCrcTable = Uint32Array.from({ length: 256 }, (_, value) => {
+  for (let bit = 0; bit < 8; bit++) {
+    value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
+  }
+  return value;
+});
+
+async function zipCrc(blob) {
+  let crc = 0xffffffff;
+  for await (const chunk of blob.stream()) {
+    for (const byte of chunk) crc = (crc >>> 8) ^ zipCrcTable[(crc ^ byte) & 255];
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function uniqueZipName(name, usedNames) {
+  const cleaned = name.replace(/[\\/:\x00-\x1f]/g, "_").replace(/^\.+$/, "_");
+  const extensionIndex = cleaned.lastIndexOf(".");
+  const base = extensionIndex > 0 ? cleaned.slice(0, extensionIndex) : cleaned;
+  const extension = extensionIndex > 0 ? cleaned.slice(extensionIndex) : "";
+  let candidate = cleaned;
+  for (let number = 2; usedNames.has(candidate.toLowerCase()); number++) {
+    candidate = base + " (" + number + ")" + extension;
+  }
+  usedNames.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function zipHeader(signature, size, versionOffset, flagsOffset, dateOffset) {
+  const header = new DataView(new ArrayBuffer(size));
+  header.setUint32(0, signature, true);
+  header.setUint16(versionOffset, 20, true);
+  header.setUint16(flagsOffset, 0x0800, true); // Имена записаны в UTF-8.
+  header.setUint16(dateOffset, 33, true); // 1 января 1980 года в формате DOS.
+  return header;
+}
+
+async function createZip(entries) {
+  const encoder = new TextEncoder();
+  const usedNames = new Set();
+  const files = entries.map(entry => ({
+    blob: entry.blob,
+    name: encoder.encode(uniqueZipName(downloadName(entry.file.name), usedNames))
+  }));
+  const directorySize = files.reduce((total, file) => total + 46 + file.name.length, 0);
+  const localSize = files.reduce((total, file) => total + 30 + file.name.length + file.blob.size, 0);
+  if (files.length >= 65535 || localSize + directorySize + 22 >= 0xffffffff) {
+    throw new Error("Слишком много данных для одного ZIP. Скачайте результаты по отдельности.");
+  }
+
+  const parts = [];
+  const directory = [];
+  let offset = 0;
+  for (const { blob, name } of files) {
+    const crc = await zipCrc(blob);
+    const local = zipHeader(0x04034b50, 30, 4, 6, 12);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, blob.size, true);
+    local.setUint32(22, blob.size, true);
+    local.setUint16(26, name.length, true);
+    parts.push(local.buffer, name, blob);
+
+    const index = zipHeader(0x02014b50, 46, 6, 8, 14);
+    index.setUint16(4, 20, true);
+    index.setUint32(16, crc, true);
+    index.setUint32(20, blob.size, true);
+    index.setUint32(24, blob.size, true);
+    index.setUint16(28, name.length, true);
+    index.setUint32(42, offset, true);
+    directory.push(index.buffer, name);
+    offset += 30 + name.length + blob.size;
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, directorySize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...parts, ...directory, end.buffer], { type: "application/zip" });
+}
+
+async function downloadAll() {
+  const entries = queues[mode].filter(entry => entry.state === "done");
+  if (running || packing || entries.length < 2) return;
+  packing = true;
+  zipStatus.hidden = false;
+  zipStatus.textContent = "Подготовка ZIP…";
+  render();
+  try {
+    const zip = await createZip(entries);
+    const url = URL.createObjectURL(zip);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = mode === "compress" ? "archiver-results.zip" : "restored-files.zip";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    zipStatus.hidden = true;
+  } catch (error) {
+    zipStatus.textContent = error.message || "Не удалось собрать ZIP.";
+  } finally {
+    packing = false;
+    render();
+  }
+}
+
 function addCell(row, value, className) {
   const cell = row.insertCell();
   cell.textContent = value;
@@ -400,13 +515,16 @@ function render() {
   const stateText = { pending: "В очереди", working: "Обработка…", done: "Готово" };
 
   queue.hidden = entries.length === 0;
-  pickButton.disabled = running;
-  clearButton.disabled = running;
-  runButton.disabled = running || !canRun;
+  pickButton.disabled = running || packing;
+  clearButton.disabled = running || packing;
+  runButton.disabled = running || packing || !canRun;
+  downloadAllButton.hidden = completed.length < 2;
+  downloadAllButton.disabled = running || packing;
+  downloadAllButton.textContent = "Скачать всё (" + completed.length + ")";
   runButton.textContent = modes[mode].action;
   dropHint.textContent = modes[mode].hint;
   modeButtons.forEach(button => {
-    button.disabled = running;
+    button.disabled = running || packing;
     button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
   });
 
@@ -446,7 +564,7 @@ function showQueueSize() {
 }
 
 function addFiles(files) {
-  if (running) return;
+  if (running || packing) return;
   for (const file of files) queues[mode].push({ file, state: "pending" });
   showQueueSize();
   render();
@@ -483,6 +601,7 @@ async function processFile(entry) {
     }
 
     const blob = await response.blob();
+    entry.blob = blob;
     entry.resultSize = blob.size;
     entry.url = URL.createObjectURL(blob);
     entry.state = "done";
@@ -497,7 +616,7 @@ async function processFile(entry) {
 
 async function runQueue() {
   const pending = queues[mode].filter(entry => entry.state === "pending" || entry.state === "error");
-  if (running || pending.length === 0) return;
+  if (running || packing || pending.length === 0) return;
   running = true;
   tokenInput.disabled = true;
 
@@ -519,8 +638,9 @@ async function runQueue() {
 
 modeButtons.forEach(button => {
   button.addEventListener("click", () => {
-    if (running) return;
+    if (running || packing) return;
     mode = button.dataset.mode;
+    zipStatus.hidden = true;
     showQueueSize();
     render();
   });
@@ -536,21 +656,23 @@ clearButton.addEventListener("click", () => {
     if (entry.url) URL.revokeObjectURL(entry.url);
   }
   queues[mode] = [];
+  zipStatus.hidden = true;
   showQueueSize();
   render();
 });
 runButton.addEventListener("click", runQueue);
+downloadAllButton.addEventListener("click", downloadAll);
 
 dropArea.addEventListener("dragenter", event => {
   event.preventDefault();
-  if (!running && event.dataTransfer.types.includes("Files")) {
+  if (!running && !packing && event.dataTransfer.types.includes("Files")) {
     dragDepth++;
     dropArea.classList.add("dragging");
   }
 });
 dropArea.addEventListener("dragover", event => {
   event.preventDefault();
-  event.dataTransfer.dropEffect = running ? "none" : "copy";
+  event.dataTransfer.dropEffect = running || packing ? "none" : "copy";
 });
 dropArea.addEventListener("dragleave", () => {
   dragDepth = Math.max(0, dragDepth - 1);
