@@ -162,33 +162,64 @@ static class CsvColumns
         return result;
     }
 
-    public static byte[] Decode(byte[] encoded)
+    public static byte[]? TryEncodeNumericDeltas(byte[] encoded)
     {
+        var rows = BinaryPrimitives.ReadInt32LittleEndian(encoded.AsSpan(2));
+        var columns = BinaryPrimitives.ReadInt32LittleEndian(encoded.AsSpan(6));
+        var deltas = (byte[])encoded.Clone();
+        return CsvNumericDelta.Transform(deltas.AsSpan(HeaderBytes), rows, columns, encode: true) ? deltas : null;
+    }
+
+    public static byte[] Decode(
+        byte[] encoded, long memoryBudgetBytes = long.MaxValue, bool restoreNumericDeltas = false)
+    {
+        if (encoded.Length < HeaderBytes)
+        {
+            throw new InvalidDataException("Заголовок таблицы CSV обрезан");
+        }
+
         var separator = encoded[0];
         var endsWithNewline = encoded[1] == 1;
         var rows = BinaryPrimitives.ReadInt32LittleEndian(encoded.AsSpan(2));
         var columns = BinaryPrimitives.ReadInt32LittleEndian(encoded.AsSpan(6));
+        var fieldCount = (long)rows * columns;
+        ReadOnlySpan<byte> body = encoded.AsSpan(HeaderBytes);
 
-        // Находим начало каждого поля в потоке столбцов
-        var fieldStarts = new int[rows * columns];
-        var fieldEnds = new int[rows * columns];
-        var position = HeaderBytes;
-
-        for (var column = 0; column < columns; column++)
+        if (rows < 1 || columns < 1 || fieldCount > body.Length)
         {
-            for (var row = 0; row < rows; row++)
-            {
-                var end = encoded.AsSpan(position).IndexOf((byte)'\n') + position;
-                fieldStarts[row * columns + column] = position;
-                fieldEnds[row * columns + column] = end;
-                position = end + 1;
-            }
+            throw new InvalidDataException("Неверные размеры таблицы CSV");
         }
 
-        // Собираем строки обратно: поля через разделитель, строки через '\n'
-        var result = new byte[encoded.Length];
-        var size = 0;
+        var offsetCount = (int)fieldCount + 1;
+        var outputLength = body.Length - (endsWithNewline ? 0 : 1);
+        var requiredBytes = (long)encoded.Length + outputLength + (long)offsetCount * sizeof(int);
 
+        if (requiredBytes > memoryBudgetBytes)
+        {
+            throw new InvalidDataException("Для восстановления таблицы CSV требуется слишком много памяти");
+        }
+
+        if (body[^1] != '\n' || body.Count((byte)'\n') != fieldCount)
+        {
+            throw new InvalidDataException("Число полей CSV не совпадает с размерами таблицы");
+        }
+
+        if (restoreNumericDeltas &&
+            !CsvNumericDelta.Transform(encoded.AsSpan(HeaderBytes), rows, columns, encode: false))
+        {
+            throw new InvalidDataException("В CSV с дельтами не найдено числовых столбцов");
+        }
+
+        var fieldOffsets = new int[offsetCount];
+        fieldOffsets[0] = HeaderBytes;
+        for (var index = 1; index < fieldOffsets.Length; index++)
+        {
+            var start = fieldOffsets[index - 1];
+            fieldOffsets[index] = start + encoded.AsSpan(start).IndexOf((byte)'\n') + 1;
+        }
+
+        var result = new byte[outputLength];
+        var size = 0;
         for (var row = 0; row < rows; row++)
         {
             for (var column = 0; column < columns; column++)
@@ -198,8 +229,9 @@ static class CsvColumns
                     result[size++] = separator;
                 }
 
-                var start = fieldStarts[row * columns + column];
-                var length = fieldEnds[row * columns + column] - start;
+                var field = column * rows + row;
+                var start = fieldOffsets[field];
+                var length = fieldOffsets[field + 1] - start - 1;
                 encoded.AsSpan(start, length).CopyTo(result.AsSpan(size));
                 size += length;
             }
@@ -210,7 +242,6 @@ static class CsvColumns
             }
         }
 
-        Array.Resize(ref result, size);
         return result;
     }
 }
