@@ -62,7 +62,7 @@ static class X86Filter
 //         дальше столбцы подряд, каждое поле заканчивается '\n'.
 static class CsvColumns
 {
-    private const int HeaderBytes = 10;
+    internal const int HeaderBytes = 10;
 
     // Возвращает null, если файл не похож на ровную таблицу (разное число полей в строках и т. п.)
     public static byte[]? TryEncode(byte[] data)

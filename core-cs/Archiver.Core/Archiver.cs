@@ -34,6 +34,10 @@ public static class ArchiveCodec
     private const byte MatchCsvMethod = 5; // столбцы CSV + CM match
     private const byte MatchRecords8Method = 6; // записи по 8 байт + CM match
     private const byte MatchCsvDeltaMethod = 7; // числовые дельты CSV + CM match
+    private const byte PackedCsvMethod = 8; // битовая упаковка целых чисел CSV
+    private const byte PackedCsvCyclesMethod = 9; // битовая упаковка целых чисел CSV с циклами
+    private const byte MatchAdaptiveRecordsMethod = 10; // двоичные записи с подбором длины и дельтами
+    private const byte MatchCsvDerivedTotalMethod = 11; // вычисляемый столбец total в CSV
 
     private const int SamplePartBytes = 85 * 1024;
     private const int AdditionalBlockOverheadBytes = 14; // два поля длины до 5 байт и 4 байта конца потока
@@ -78,6 +82,8 @@ public static class ArchiveCodec
         // Кандидаты: метод + данные, которые он будет сжимать (исходные или после фильтра).
         // Уже сжатым форматам старая модель не нужна: проверяем только, есть ли смысл сжимать вообще.
         var candidates = new List<(byte Method, byte[] Data)>();
+        byte[]? packedCsv = null;
+        var packedCsvMethod = PackedCsvMethod;
 
         switch (kind)
         {
@@ -91,16 +97,25 @@ public static class ArchiveCodec
 
                 if (columns != null)
                 {
+                    packedCsv = CsvPackedIntegers.TryEncode(columns, data.Length - HeaderBytes, out var usesCycles);
+                    packedCsvMethod = usesCycles ? PackedCsvCyclesMethod : PackedCsvMethod;
                     candidates.Add((ContextCsvMethod, columns));
                     var deltaColumns = CsvColumns.TryEncodeNumericDeltas(columns);
-                    if (deltaColumns is not null &&
-                        MeasureDeflateSize(TakeSample(deltaColumns)) + 1 < MeasureDeflateSize(TakeSample(columns)))
+                    if (CsvDeltasHelp(columns, deltaColumns))
                     {
-                        candidates.Add((MatchCsvDeltaMethod, deltaColumns));
+                        candidates.Add((MatchCsvDeltaMethod, deltaColumns!));
                     }
                     else
                     {
                         candidates.Add((MatchCsvMethod, columns));
+                    }
+
+                    var withoutTotal = CsvDerivedTotal.TryRemove(data, columns);
+                    if (withoutTotal is not null)
+                    {
+                        var derivedDeltas = CsvDerivedTotal.TryEncodeDeltas(withoutTotal);
+                        var candidate = CsvDeltasHelp(withoutTotal, derivedDeltas) ? derivedDeltas! : withoutTotal;
+                        candidates.Add((MatchCsvDerivedTotalMethod, candidate));
                     }
                 }
 
@@ -124,6 +139,12 @@ public static class ArchiveCodec
                     {
                         candidates.Add((MatchRecords8Method, RecordShuffle8.Encode(data)));
                     }
+
+                    var adaptive = RecordShuffleAdaptive.TryEncode(data);
+                    if (adaptive is not null)
+                    {
+                        candidates.Add((MatchAdaptiveRecordsMethod, adaptive));
+                    }
                 }
 
                 break;
@@ -142,7 +163,9 @@ public static class ArchiveCodec
 
         Parallel.For(0, candidates.Count, i =>
         {
-            samples[i] = TakeSample(candidates[i].Data);
+            samples[i] = candidates[i].Method == MatchAdaptiveRecordsMethod
+                ? RecordShuffleAdaptive.TakeSample(candidates[i].Data, SamplePartBytes * 3)
+                : TakeSample(candidates[i].Data);
             var timer = System.Diagnostics.Stopwatch.StartNew();
             probes[i] = CompressSample(samples[i], candidates[i].Method);
             probeSeconds[i] = timer.Elapsed.TotalSeconds;
@@ -202,8 +225,9 @@ public static class ArchiveCodec
 
         if (best < 0)
         {
-            report = new CompressReport(kind.ToString(), MethodName(StoreMethod), bestProbeRatio, 0, bestProbeSeconds);
-            return WithHeader(StoreMethod, data, data);
+            var fallbackMethod = packedCsv is null ? StoreMethod : packedCsvMethod;
+            report = new CompressReport(kind.ToString(), MethodName(fallbackMethod), bestProbeRatio, 0, bestProbeSeconds);
+            return WithHeader(fallbackMethod, data, packedCsv ?? data);
         }
 
         var (bestMethod, bestData) = candidates[best];
@@ -213,6 +237,12 @@ public static class ArchiveCodec
         var payload = isWholeFile
             ? BlockCodec.WrapSingle(probes[best])
             : CompressBlocks(bestData, blocks, bestMethod);
+
+        if (packedCsv is not null && packedCsv.Length < payload.Length)
+        {
+            report = new CompressReport(kind.ToString(), MethodName(packedCsvMethod), 0, 0, 0);
+            return WithHeader(packedCsvMethod, data, packedCsv);
+        }
 
         // Страховка: архив не должен быть больше исходника (лимит арены — 2 × размер + 1024)
         var method = payload.Length < data.Length ? bestMethod : StoreMethod;
@@ -254,7 +284,7 @@ public static class ArchiveCodec
 
         var method = (byte)(archive[0] & ~SignatureMask);
 
-        if (method > MatchCsvDeltaMethod)
+        if (method > MatchCsvDerivedTotalMethod)
         {
             throw new InvalidDataException($"Неизвестный метод: {method}");
         }
@@ -265,7 +295,14 @@ public static class ArchiveCodec
 
         try
         {
-            data = method == StoreMethod ? payload.ToArray() : DecompressBlocks(payload, method);
+            data = method switch
+            {
+                StoreMethod => payload.ToArray(),
+                PackedCsvMethod or PackedCsvCyclesMethod => CsvPackedIntegers.Decode(
+                    archive, HeaderBytes, DecompressionBudgetBytes - archive.Length,
+                    allowCycles: method == PackedCsvCyclesMethod),
+                _ => DecompressBlocks(payload, method),
+            };
 
             // Отменяем фильтр, если он был
             data = method switch
@@ -276,6 +313,8 @@ public static class ArchiveCodec
                         data, DecompressionBudgetBytes - archive.Length,
                         restoreNumericDeltas: method == MatchCsvDeltaMethod),
                 MatchRecords8Method => RecordShuffle8.Decode(data),
+                MatchAdaptiveRecordsMethod => RecordShuffleAdaptive.Decode(data, DecompressionBudgetBytes - archive.Length),
+                MatchCsvDerivedTotalMethod => CsvDerivedTotal.Decode(data, DecompressionBudgetBytes - archive.Length),
                 _ => data,
             };
         }
@@ -311,6 +350,10 @@ public static class ArchiveCodec
             MatchCsvMethod => "столбцы + CM match",
             MatchRecords8Method => "записи по 8 байт + CM match",
             MatchCsvDeltaMethod => "числовые дельты CSV + CM match",
+            PackedCsvMethod => "битовая упаковка целых чисел CSV",
+            PackedCsvCyclesMethod => "битовая упаковка целых чисел CSV с циклами",
+            MatchAdaptiveRecordsMethod => "двоичные записи с подбором длины и дельтами + CM match",
+            MatchCsvDerivedTotalMethod => "вычисляемый столбец total в CSV + CM match",
             _ => "неизвестно",
         };
     }
@@ -318,7 +361,7 @@ public static class ArchiveCodec
     private static bool UsesMatchModel(byte method)
     {
         return method is MatchMethod or MatchX86Method or MatchCsvMethod
-            or MatchRecords8Method or MatchCsvDeltaMethod;
+            or MatchRecords8Method or MatchCsvDeltaMethod or MatchAdaptiveRecordsMethod or MatchCsvDerivedTotalMethod;
     }
 
     private static byte[] CompressSample(byte[] data, byte method)
@@ -354,6 +397,12 @@ public static class ArchiveCodec
         BitConverter.TryWriteBytes(result.AsSpan(1), Crc32.Compute(original));
         payload.CopyTo(result, HeaderBytes);
         return result;
+    }
+
+    private static bool CsvDeltasHelp(byte[] columns, byte[]? deltas)
+    {
+        return deltas is not null &&
+            MeasureDeflateSize(TakeSample(deltas)) + 1 < MeasureDeflateSize(TakeSample(columns));
     }
 
     private static long MeasureDeflateSize(byte[] sample)
