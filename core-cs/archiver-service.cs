@@ -8,6 +8,7 @@
 #:property PublishAot=false
 
 // HTTP-сервис архиватора по спецификации арены v1.
+// Автор: Nordic (@NORDIC-01).
 // Ядро — Archiver.Core (контекстные модели + арифметический кодер),
 // этот файл — только обвязка: API + веб-страница.
 // Запуск из папки core-cs: dotnet run -c Release archiver-service.cs
@@ -118,41 +119,45 @@ async Task<IResult> HandleBytesAsync(HttpContext context, bool isCompress)
                 "неверный или отсутствующий токен");
     }
 
-    byte[] input;
-    try
+    // Токен уже проверен выше; очередь на тяжёлую работу встаёт ДО чтения тела:
+    // лишние запросы не держат буферы в ожидании, а сразу получают понятный статус
+    if (!await heavyGate.WaitAsync(0, context.RequestAborted))
     {
-        input = await ReadBodyAsync(context.Request, BodyLimit);
-    }
-    catch (BodyTooLargeException)
-    {
-        return Error(StatusCodes.Status413PayloadTooLarge, "too_large",
-            "тело запроса больше лимита 110 МБ");
+        return Error(StatusCodes.Status503ServiceUnavailable, "busy",
+            "сервер занят другой операцией — повторите запрос позже");
     }
 
+    byte[] input;
     byte[] output;
     try
     {
-        // одна тяжёлая операция за раз: ядро занимает все ядра процессора
-        await heavyGate.WaitAsync(context.RequestAborted);
         try
         {
-            output = await Task.Run(
-                () => isCompress ? ArchiveCodec.Compress(input) : ArchiveCodec.Decompress(input),
-                context.RequestAborted);
+            input = await ReadBodyAsync(context.Request, BodyLimit, context.RequestAborted);
         }
-        finally
+        catch (BodyTooLargeException)
         {
-            heavyGate.Release();
+            return Error(StatusCodes.Status413PayloadTooLarge, "too_large",
+                "тело запроса больше лимита 110 МБ");
         }
+
+        // одна тяжёлая операция за раз: ядро занимает все ядра процессора
+        output = await Task.Run(
+            () => isCompress ? ArchiveCodec.Compress(input) : ArchiveCodec.Decompress(input),
+            context.RequestAborted);
     }
     catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
     {
-        return Results.Empty; // клиент сам отключился
+        return Results.Empty; // клиент сам отключился — отмена дошла и до чтения тела, и до сжатия
     }
     catch (InvalidDataException ex)
     {
         return Error(StatusCodes.Status400BadRequest, "bad_archive",
             string.IsNullOrWhiteSpace(ex.Message) ? "битый архив" : ex.Message);
+    }
+    finally
+    {
+        heavyGate.Release();
     }
 
     context.Items["in"] = input.Length;
@@ -162,7 +167,7 @@ async Task<IResult> HandleBytesAsync(HttpContext context, bool isCompress)
 
 // ---------- вспомогательное ----------
 
-static async Task<byte[]> ReadBodyAsync(HttpRequest request, long limit)
+static async Task<byte[]> ReadBodyAsync(HttpRequest request, long limit, CancellationToken cancellation)
 {
     if (request.ContentLength > limit)
         throw new BodyTooLargeException();
@@ -171,7 +176,8 @@ static async Task<byte[]> ReadBodyAsync(HttpRequest request, long limit)
     var buffer = new byte[64 * 1024];
     long total = 0;
     int read;
-    while ((read = await request.Body.ReadAsync(buffer)) > 0)
+    // отмену клиента пробрасываем прямо в чтение: отключившийся клиент не держит запрос
+    while ((read = await request.Body.ReadAsync(buffer, cancellation)) > 0)
     {
         total += read;
         if (total > limit)
@@ -188,7 +194,8 @@ static string JsonError(string code, string message) =>
     JsonSerializer.Serialize(new { error = new { code, message } });
 
 // =====================================================================
-// Веб-страница: две кнопки, размеры, коэффициент, время, текст ошибки.
+// Веб-страница: несколько файлов за раз, уникальные имена загрузок,
+// ввод токена после 401 с продолжением очереди, статистика по каждому файлу.
 // =====================================================================
 
 // Страница — константа в классе: локальную константу нельзя использовать выше её объявления (ошибка CS0841)
@@ -206,14 +213,16 @@ static class Page
   body { font-family: system-ui, sans-serif; background:#0b1220; color:#e6ecf5; margin:0; }
   .wrap { max-width: 720px; margin: 0 auto; padding: 32px 20px 60px; }
   h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 19px; margin: 0 0 12px; }
   .sub { color:#9fb0c9; margin-bottom: 28px; }
   .card { background:#111a2e; border:1px solid #23324f; border-radius: 14px; padding: 20px; margin-bottom: 16px; }
   .row { display:flex; gap: 12px; align-items:center; flex-wrap: wrap; }
   button { background:#3b82f6; color:#fff; border:0; border-radius: 10px; padding: 10px 18px; font-size: 15px; cursor:pointer; }
   button:disabled { opacity:.5; cursor: default; }
-  .stats { margin-top: 12px; color:#c8d4e6; font-size: 14px; line-height: 1.6; }
+  .stats { margin-top: 12px; color:#c8d4e6; font-size: 14px; line-height: 1.6; white-space: pre-wrap; }
   .err { color:#ff8080; margin-top: 12px; white-space: pre-wrap; }
   input[type=file] { color:#c8d4e6; }
+  input[type=password] { background:#0b1220; border:1px solid #23324f; color:#e6ecf5; border-radius: 8px; padding: 8px 12px; font-size: 14px; }
 </style>
 </head>
 <body>
@@ -221,10 +230,19 @@ static class Page
   <h1>Archiver</h1>
   <p class="sub">Собственный архиватор без потерь. Файлы не сохраняются на диск — только память запроса.</p>
 
+  <div class="card" id="tokenCard" hidden>
+    <h2>Нужен токен</h2>
+    <p class="stats">Сервис закрыт токеном. Введите его — очередь продолжится с текущего файла.</p>
+    <div class="row">
+      <input type="password" id="tokenInput" placeholder="токен" autocomplete="off">
+      <button id="tokenBtn">Продолжить</button>
+    </div>
+  </div>
+
   <div class="card">
     <h2>Сжать</h2>
     <div class="row">
-      <input type="file" id="fileC">
+      <input type="file" id="fileC" multiple>
       <button id="btnC">Сжать</button>
     </div>
     <div class="stats" id="statC"></div>
@@ -234,7 +252,7 @@ static class Page
   <div class="card">
     <h2>Распаковать</h2>
     <div class="row">
-      <input type="file" id="fileD">
+      <input type="file" id="fileD" multiple>
       <button id="btnD">Распаковать</button>
     </div>
     <div class="stats" id="statD"></div>
@@ -249,50 +267,122 @@ function fmt(n) {
   return (n / 1048576).toFixed(2) + " МБ";
 }
 
-async function send(file, url, btn, stat, err, addSuffix, stripArc) {
-  err.textContent = "";
-  stat.textContent = "";
-  if (!file) { err.textContent = "Выберите файл."; return; }
-  btn.disabled = true;
-  const t0 = performance.now();
-  try {
-    const res = await fetch(url, { method: "POST", body: file });
-    if (!res.ok) {
-      let msg = "Ошибка " + res.status;
-      try {
-        const j = await res.json();
-        if (j && j.error && j.error.message) msg = j.error.message;
-      } catch (e) {}
-      err.textContent = msg;
-      return;
-    }
-    const blob = await res.blob();
-    const ms = Math.round(performance.now() - t0);
-    let name = file.name;
-    if (stripArc && name.endsWith(".arc")) name = name.slice(0, -4);
-    else if (addSuffix) name += addSuffix;
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = name;
-    a.click();
-    URL.revokeObjectURL(a.href);
-    const ratio = file.size > 0 ? (blob.size / file.size) : 1;
-    stat.textContent = "Было: " + fmt(file.size) + " → стало: " + fmt(blob.size) +
-      " · коэффициент: " + ratio.toFixed(3) + " · время: " + ms + " мс";
-  } catch (e) {
-    err.textContent = "Не удалось связаться с сервисом: " + e;
-  } finally {
-    btn.disabled = false;
+// Уже занятые имена загрузок: второй sample.txt получит имя sample (2).txt,
+// а не sample.txt (2) — расширение не теряется
+const usedNames = new Set();
+function uniqueName(name) {
+  if (!usedNames.has(name)) return name;
+  const dot = name.lastIndexOf(".");
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  for (let i = 2; ; i++) {
+    const candidate = base + " (" + i + ")" + ext;
+    if (!usedNames.has(candidate)) return candidate;
   }
 }
 
+let token = null;      // Bearer-токен, вводится после первого 401
+let giveToken = null;  // сюда резолвится ожидание ввода токена
+
+function requestToken() {
+  document.getElementById("tokenCard").hidden = false;
+  const input = document.getElementById("tokenInput");
+  input.value = "";
+  input.focus();
+  return new Promise(resolve => { giveToken = resolve; });
+}
+
+function submitToken() {
+  if (!giveToken) return;
+  const value = document.getElementById("tokenInput").value.trim();
+  document.getElementById("tokenCard").hidden = true;
+  const resolve = giveToken;
+  giveToken = null;
+  resolve(value);
+}
+
+document.getElementById("tokenBtn").onclick = submitToken;
+document.getElementById("tokenInput").addEventListener("keydown", e => {
+  if (e.key === "Enter") submitToken();
+});
+
+// Один файл: при 401 обработка приостанавливается, после ввода токена этот же
+// файл отправляется повторно уже с токеном
+async function sendOne(file, url) {
+  const headers = token ? { "Authorization": "Bearer " + token } : undefined;
+  const res = await fetch(url, { method: "POST", body: file, headers });
+  if (res.status === 401) {
+    token = await requestToken();
+    if (!token) throw new Error("остановлено: токен не введён");
+    return sendOne(file, url);
+  }
+  if (!res.ok) {
+    let msg = "Ошибка " + res.status;
+    try {
+      const j = await res.json();
+      if (j && j.error && j.error.message) msg = j.error.message;
+    } catch (e) {}
+    throw new Error(msg);
+  }
+  return res.blob();
+}
+
+// Очередь файлов: обрабатываем по одному, ошибка одного файла не рвёт остальные
+async function sendMany(files, url, btn, stat, err, addSuffix, stripArc) {
+  err.textContent = "";
+  stat.textContent = "";
+  if (!files.length) { err.textContent = "Выберите файлы."; return; }
+  btn.disabled = true;
+  const totalStart = performance.now();
+  let ok = 0, failed = 0;
+  const lines = [];
+  let stoppedByToken = false;
+
+  for (const file of files) {
+    const t0 = performance.now();
+    try {
+      const blob = await sendOne(file, url);
+      let name = uniqueName(file.name);
+      usedNames.add(name);
+      if (stripArc && name.endsWith(".arc")) name = name.slice(0, -4);
+      else if (addSuffix) name += addSuffix;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      const ratio = file.size > 0 ? (blob.size / file.size) : 1;
+      lines.push(file.name + " → " + name + ": " + fmt(file.size) + " → " + fmt(blob.size) +
+        " · коэффициент " + ratio.toFixed(3) + " · " + Math.round(performance.now() - t0) + " мс");
+      ok++;
+    } catch (e) {
+      lines.push(file.name + " — ошибка: " + e.message);
+      failed++;
+      if (String(e.message).indexOf("токен") !== -1) {
+        lines.push("— очередь остановлена, остальные файлы ждут токена —");
+        stoppedByToken = true;
+        break;
+      }
+    }
+    stat.textContent = lines.join("\n");
+  }
+
+  if (stoppedByToken) {
+    lines.push("Чтобы продолжить: введите токен и нажмите кнопку заново — уже скачанные файлы не пострадают.");
+  }
+  stat.textContent = lines.join("\n") +
+    "\nИтог: " + ok + " успешно, " + failed + " с ошибкой, всего " +
+    Math.round(performance.now() - totalStart) + " мс";
+  btn.disabled = false;
+}
+
 document.getElementById("btnC").onclick = () =>
-  send(document.getElementById("fileC").files[0], "/v1/compress",
+  sendMany(Array.from(document.getElementById("fileC").files), "/v1/compress",
     document.getElementById("btnC"), document.getElementById("statC"),
     document.getElementById("errC"), ".arc", false);
 
 document.getElementById("btnD").onclick = () =>
-  send(document.getElementById("fileD").files[0], "/v1/decompress",
+  sendMany(Array.from(document.getElementById("fileD").files), "/v1/decompress",
     document.getElementById("btnD"), document.getElementById("statD"),
     document.getElementById("errD"), "", true);
 </script>
