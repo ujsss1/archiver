@@ -348,12 +348,13 @@ static class Page
 <script>
 const modes = {
   compress: { endpoint: "/v1/compress", action: "Сжать файлы", hint: "Один или несколько файлов" },
-  decompress: { endpoint: "/v1/decompress", action: "Распаковать файлы", hint: "Один или несколько архивов .arc" }
+  decompress: { endpoint: "/v1/decompress", action: "Распаковать файлы", hint: "Файлы .arc или ZIP, полученный через «Скачать всё»" }
 };
 const queues = { compress: [], decompress: [] };
 let mode = "compress";
 let running = false;
 let packing = false;
+let readingZip = false;
 let dragDepth = 0;
 
 const dropArea = document.getElementById("drop-area");
@@ -475,9 +476,84 @@ async function createZip(entries) {
   return new Blob([...parts, ...directory, end.buffer], { type: "application/zip" });
 }
 
+async function zipView(blob, offset, size) {
+  return new DataView(await blob.slice(offset, offset + size).arrayBuffer());
+}
+
+async function readZip(file) {
+  const invalid = "ZIP повреждён или создан в другом формате. Выберите ZIP из «Скачать всё».";
+  if (file.size < 22 || file.size >= 0xffffffff) throw new Error(invalid);
+
+  // В наших ZIP файлы хранятся без сжатия, а оглавление заканчивается блоком из 22 байт.
+  const endOffset = file.size - 22;
+  const end = await zipView(file, endOffset, 22);
+  const count = end.getUint16(10, true);
+  const directoryOffset = end.getUint32(16, true);
+  if (end.getUint32(0, true) !== 0x06054b50 || end.getUint32(4, true) !== 0
+      || end.getUint16(8, true) !== count || end.getUint16(20, true) !== 0
+      || count === 0 || count === 65535
+      || directoryOffset + end.getUint32(12, true) !== endOffset) {
+    throw new Error(invalid);
+  }
+
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const archives = [];
+  let directoryPosition = directoryOffset;
+  let localPosition = 0;
+  for (let entry = 0; entry < count; entry++) {
+    if (directoryPosition + 46 > endOffset || localPosition + 30 > directoryOffset) {
+      throw new Error(invalid);
+    }
+
+    const index = await zipView(file, directoryPosition, 46);
+    const nameSize = index.getUint16(28, true);
+    const size = index.getUint32(24, true);
+    const nextPosition = directoryPosition + 46 + nameSize;
+    if (index.getUint32(0, true) !== 0x02014b50 || index.getUint32(8, true) !== 0x0800
+        || index.getUint32(20, true) !== size || index.getUint16(30, true) !== 0
+        || index.getUint16(32, true) !== 0 || index.getUint16(34, true) !== 0
+        || index.getUint32(42, true) !== localPosition
+        || nameSize === 0 || nextPosition > endOffset) {
+      throw new Error(invalid);
+    }
+
+    const local = await zipView(file, localPosition, 30);
+    const dataStart = localPosition + 30 + nameSize;
+    const dataEnd = dataStart + size;
+    if (local.getUint32(0, true) !== 0x04034b50 || local.getUint32(6, true) !== 0x0800
+        || local.getUint32(14, true) !== index.getUint32(16, true)
+        || local.getUint32(18, true) !== size || local.getUint32(22, true) !== size
+        || local.getUint16(26, true) !== nameSize || local.getUint16(28, true) !== 0
+        || dataEnd > directoryOffset) {
+      throw new Error(invalid);
+    }
+
+    const nameBytes = await file.slice(directoryPosition + 46, nextPosition).arrayBuffer();
+    const localNameBytes = await file.slice(localPosition + 30, dataStart).arrayBuffer();
+    let name;
+    try {
+      name = decoder.decode(nameBytes);
+      if (decoder.decode(localNameBytes) !== name) throw new Error(invalid);
+    } catch {
+      throw new Error(invalid);
+    }
+    if (!/\.arc$/i.test(name) || /[\\/:\x00-\x1f]/.test(name)) {
+      throw new Error("Для распаковки ZIP должен содержать только файлы .arc.");
+    }
+
+    const archive = file.slice(dataStart, dataEnd);
+    if (await zipCrc(archive) !== index.getUint32(16, true)) throw new Error(invalid);
+    archives.push(new File([archive], name));
+    directoryPosition = nextPosition;
+    localPosition = dataEnd;
+  }
+  if (directoryPosition !== endOffset || localPosition !== directoryOffset) throw new Error(invalid);
+  return archives;
+}
+
 async function downloadAll() {
   const entries = queues[mode].filter(entry => entry.state === "done");
-  if (running || packing || entries.length < 2) return;
+  if (running || packing || readingZip || entries.length < 2) return;
   packing = true;
   zipStatus.hidden = false;
   zipStatus.textContent = "Подготовка ZIP…";
@@ -515,16 +591,17 @@ function render() {
   const stateText = { pending: "В очереди", working: "Обработка…", done: "Готово" };
 
   queue.hidden = entries.length === 0;
-  pickButton.disabled = running || packing;
-  clearButton.disabled = running || packing;
-  runButton.disabled = running || packing || !canRun;
+  const busy = running || packing || readingZip;
+  pickButton.disabled = busy;
+  clearButton.disabled = busy;
+  runButton.disabled = busy || !canRun;
   downloadAllButton.hidden = completed.length < 2;
-  downloadAllButton.disabled = running || packing;
+  downloadAllButton.disabled = busy;
   downloadAllButton.textContent = "Скачать всё (" + completed.length + ")";
   runButton.textContent = modes[mode].action;
   dropHint.textContent = modes[mode].hint;
   modeButtons.forEach(button => {
-    button.disabled = running || packing;
+    button.disabled = busy;
     button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
   });
 
@@ -538,7 +615,7 @@ function render() {
     addCell(row, entry.resultSize === undefined ? "—" : formatRatio(entry.file.size, entry.resultSize));
     addCell(row, entry.duration === undefined ? "—" : entry.duration + " мс");
     const stateCell = addCell(row, entry.error || stateText[entry.state], "row-status");
-    stateCell.dataset.state = entry.state;
+    stateCell.dataset.state = entry.state === "invalid" ? "error" : entry.state;
     const action = addCell(row, "—");
     if (entry.url) {
       const link = document.createElement("a");
@@ -563,11 +640,31 @@ function showQueueSize() {
   status.textContent = count ? "В списке: " + count : "Файлы ещё не выбраны";
 }
 
-function addFiles(files) {
-  if (running || packing) return;
-  for (const file of files) queues[mode].push({ file, state: "pending" });
-  showQueueSize();
-  render();
+async function addFiles(files) {
+  if (running || packing || readingZip) return;
+  const entries = queues[mode];
+  try {
+    for (const file of files) {
+      if (mode === "compress" || !/\.zip$/i.test(file.name)) {
+        entries.push({ file, state: "pending" });
+        continue;
+      }
+
+      readingZip = true;
+      status.textContent = "Открываем ZIP: " + file.name;
+      render();
+      try {
+        const archives = await readZip(file);
+        for (const archive of archives) entries.push({ file: archive, state: "pending" });
+      } catch (error) {
+        entries.push({ file, state: "invalid", error: error.message || "Не удалось открыть ZIP." });
+      }
+    }
+  } finally {
+    readingZip = false;
+    showQueueSize();
+    render();
+  }
 }
 
 async function processFile(entry) {
@@ -616,7 +713,7 @@ async function processFile(entry) {
 
 async function runQueue() {
   const pending = queues[mode].filter(entry => entry.state === "pending" || entry.state === "error");
-  if (running || packing || pending.length === 0) return;
+  if (running || packing || readingZip || pending.length === 0) return;
   running = true;
   tokenInput.disabled = true;
 
@@ -638,7 +735,7 @@ async function runQueue() {
 
 modeButtons.forEach(button => {
   button.addEventListener("click", () => {
-    if (running || packing) return;
+    if (running || packing || readingZip) return;
     mode = button.dataset.mode;
     zipStatus.hidden = true;
     showQueueSize();
@@ -648,7 +745,7 @@ modeButtons.forEach(button => {
 
 pickButton.addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", () => {
-  addFiles(fileInput.files);
+  addFiles(Array.from(fileInput.files));
   fileInput.value = "";
 });
 clearButton.addEventListener("click", () => {
@@ -665,14 +762,14 @@ downloadAllButton.addEventListener("click", downloadAll);
 
 dropArea.addEventListener("dragenter", event => {
   event.preventDefault();
-  if (!running && !packing && event.dataTransfer.types.includes("Files")) {
+  if (!running && !packing && !readingZip && event.dataTransfer.types.includes("Files")) {
     dragDepth++;
     dropArea.classList.add("dragging");
   }
 });
 dropArea.addEventListener("dragover", event => {
   event.preventDefault();
-  event.dataTransfer.dropEffect = running || packing ? "none" : "copy";
+  event.dataTransfer.dropEffect = running || packing || readingZip ? "none" : "copy";
 });
 dropArea.addEventListener("dragleave", () => {
   dragDepth = Math.max(0, dragDepth - 1);
@@ -682,7 +779,7 @@ dropArea.addEventListener("drop", event => {
   event.preventDefault();
   dragDepth = 0;
   dropArea.classList.remove("dragging");
-  addFiles(event.dataTransfer.files);
+  addFiles(Array.from(event.dataTransfer.files));
 });
 render();
 </script>
