@@ -4,6 +4,8 @@
 // Старшие 4 бита первого байта — подпись нашего формата (A = версия 1), младшие 4 бита — номер метода (0–15).
 // По подписи отличаем свой архив от чужих данных, по CRC32 — целый архив от повреждённого.
 
+using System.IO.Compression;
+
 namespace Archiver;
 
 // Настройки сжатия. По умолчанию всё включено; остальное нужно только для замеров и проверок.
@@ -22,6 +24,7 @@ public static class ArchiveCodec
     private const byte Signature = 0xA0;
     private const byte SignatureMask = 0xF0;
     private const int HeaderBytes = 5;
+    internal const long DecompressionBudgetBytes = 2L << 30;
 
     private const byte StoreMethod = 0;
     private const byte MatchMethod = 1;
@@ -30,8 +33,10 @@ public static class ArchiveCodec
     private const byte ContextCsvMethod = 4; // столбцы CSV + CM 1-6
     private const byte MatchCsvMethod = 5; // столбцы CSV + CM match
     private const byte MatchRecords8Method = 6; // записи по 8 байт + CM match
+    private const byte MatchCsvDeltaMethod = 7; // числовые дельты CSV + CM match
 
     private const int SamplePartBytes = 85 * 1024;
+    private const int AdditionalBlockOverheadBytes = 14; // два поля длины до 5 байт и 4 байта конца потока
     private const double MinUsefulRatio = 1.005; // слабее этого сжатие не окупает потраченное время
     private const double CompressedMinUsefulRatio = 1.04; // подобрано всего по двум картинкам, предварительно
 
@@ -52,6 +57,8 @@ public static class ArchiveCodec
 
     private const int MaxBlocks = 8; // каждый блок — своя модель на ~100–180 МБ памяти
     private const int MinBlockBytes = 4 * 1024 * 1024; // блоки меньше 4 МБ заметно портят сжатие
+    private const long ContextModelBytes = 81L << 20;
+    private const long MatchModelBytes = 100L << 20;
 
     public static byte[] Compress(byte[] data)
     {
@@ -85,7 +92,16 @@ public static class ArchiveCodec
                 if (columns != null)
                 {
                     candidates.Add((ContextCsvMethod, columns));
-                    candidates.Add((MatchCsvMethod, columns));
+                    var deltaColumns = CsvColumns.TryEncodeNumericDeltas(columns);
+                    if (deltaColumns is not null &&
+                        MeasureDeflateSize(TakeSample(deltaColumns)) + 1 < MeasureDeflateSize(TakeSample(columns)))
+                    {
+                        candidates.Add((MatchCsvDeltaMethod, deltaColumns));
+                    }
+                    else
+                    {
+                        candidates.Add((MatchCsvMethod, columns));
+                    }
                 }
 
                 break;
@@ -132,51 +148,65 @@ public static class ArchiveCodec
             probeSeconds[i] = timer.Elapsed.TotalSeconds;
         });
 
-        // Победителя выбираем по порядку: при равенстве выигрывает тот, кто раньше в списке.
-        // Так результат не зависит от того, какое ядро закончило первым.
-        var best = 0;
+        var minimumRatio = kind == FileKind.Compressed ? CompressedMinUsefulRatio : MinUsefulRatio;
+        var best = -1;
+        var bestArchiveBytes = double.PositiveInfinity;
         var bestRatio = 0.0;
+        var predictedSeconds = 0.0;
+        var blocks = 0;
+        var bestProbeRatio = 0.0;
+        var bestProbeSeconds = 0.0;
 
         for (var i = 0; i < candidates.Count; i++)
         {
-            // Длина данных после фильтра может отличаться, поэтому сравниваем коэффициенты
-            var ratio = (double)samples[i].Length / probes[i].Length;
+            var sampleLength = samples[i].Length;
+            var candidateLength = candidates[i].Data.Length;
+            var ratio = (double)sampleLength / probes[i].Length;
+            var candidateSeconds = probeSeconds[i] / sampleLength * candidateLength * DecompressSlowdown;
+            var useful = kind == FileKind.Compressed && sampleLength == candidateLength
+                ? (long)probes[i].Length + 1 < data.Length
+                : ratio >= minimumRatio;
 
-            if (ratio > bestRatio)
+            if (ratio > bestProbeRatio)
             {
-                best = i;
-                bestRatio = ratio;
+                bestProbeRatio = ratio;
+                bestProbeSeconds = useful ? candidateSeconds : 0.0;
             }
+
+            if (!useful)
+            {
+                continue;
+            }
+
+            var candidateBlocks = options.ForceBlocks ?? ChooseBlocks(candidateSeconds, data.Length, candidateLength);
+            if (candidateBlocks == 0)
+            {
+                continue;
+            }
+
+            var candidateArchiveBytes = HeaderBytes + 1.0
+                + (double)probes[i].Length * candidateLength / sampleLength
+                + (candidateBlocks - 1) * (double)AdditionalBlockOverheadBytes;
+
+            if (candidateArchiveBytes >= bestArchiveBytes)
+            {
+                continue;
+            }
+
+            best = i;
+            bestArchiveBytes = candidateArchiveBytes;
+            bestRatio = ratio;
+            predictedSeconds = candidateSeconds;
+            blocks = candidateBlocks;
+        }
+
+        if (best < 0)
+        {
+            report = new CompressReport(kind.ToString(), MethodName(StoreMethod), bestProbeRatio, 0, bestProbeSeconds);
+            return WithHeader(StoreMethod, data, data);
         }
 
         var (bestMethod, bestData) = candidates[best];
-
-        // Проба на уже сжатых форматах завышает результат (PNG: проба 1,03, целый файл 1,002)
-        // Если проба охватила весь сжатый файл, точный размер уже известен.
-        // К потоку кодера добавится один байт с числом блоков.
-        var wholeCompressedFile = kind == FileKind.Compressed
-            && samples[best].Length == data.Length;
-        var useStore = wholeCompressedFile
-            ? (long)probes[best].Length + 1 >= data.Length
-            : bestRatio < (kind == FileKind.Compressed ? CompressedMinUsefulRatio : MinUsefulRatio);
-
-        if (useStore)
-        {
-            report = new CompressReport(kind.ToString(), MethodName(StoreMethod), bestRatio, 0, 0);
-            return WithHeader(StoreMethod, data, data);
-        }
-
-        // Прогноз: скорость пробы × весь файл. Пробы шли одновременно и мешали друг другу,
-        // поэтому прогноз скорее завышен — это ошибка в безопасную сторону
-        var predictedSeconds = probeSeconds[best] / samples[best].Length * bestData.Length * DecompressSlowdown;
-        var blocks = options.ForceBlocks ?? ChooseBlocks(predictedSeconds, data.Length, bestData.Length);
-
-        if (blocks == 0)
-        {
-            // Даже на всех блоках не успеваем: честно отдаём файл без сжатия, это лучше, чем таймаут
-            report = new CompressReport(kind.ToString(), MethodName(StoreMethod), bestRatio, 0, predictedSeconds);
-            return WithHeader(StoreMethod, data, data);
-        }
 
         // Если кусочек и есть весь файл, сжимать второй раз незачем
         var isWholeFile = samples[best].Length == bestData.Length && blocks == 1;
@@ -224,7 +254,7 @@ public static class ArchiveCodec
 
         var method = (byte)(archive[0] & ~SignatureMask);
 
-        if (method > MatchRecords8Method)
+        if (method > MatchCsvDeltaMethod)
         {
             throw new InvalidDataException($"Неизвестный метод: {method}");
         }
@@ -241,7 +271,10 @@ public static class ArchiveCodec
             data = method switch
             {
                 MatchX86Method => X86Filter.Decode(data),
-                ContextCsvMethod or MatchCsvMethod => CsvColumns.Decode(data),
+                ContextCsvMethod or MatchCsvMethod or MatchCsvDeltaMethod =>
+                    CsvColumns.Decode(
+                        data, DecompressionBudgetBytes - archive.Length,
+                        restoreNumericDeltas: method == MatchCsvDeltaMethod),
                 MatchRecords8Method => RecordShuffle8.Decode(data),
                 _ => data,
             };
@@ -277,13 +310,15 @@ public static class ArchiveCodec
             ContextCsvMethod => "столбцы + CM 1-6",
             MatchCsvMethod => "столбцы + CM match",
             MatchRecords8Method => "записи по 8 байт + CM match",
+            MatchCsvDeltaMethod => "числовые дельты CSV + CM match",
             _ => "неизвестно",
         };
     }
 
     private static bool UsesMatchModel(byte method)
     {
-        return method is MatchMethod or MatchX86Method or MatchCsvMethod or MatchRecords8Method;
+        return method is MatchMethod or MatchX86Method or MatchCsvMethod
+            or MatchRecords8Method or MatchCsvDeltaMethod;
     }
 
     private static byte[] CompressSample(byte[] data, byte method)
@@ -302,9 +337,14 @@ public static class ArchiveCodec
 
     private static byte[] DecompressBlocks(ReadOnlyMemory<byte> payload, byte method)
     {
+        var parallelLimit = Math.Min(MaxBlocks, Environment.ProcessorCount);
+
+        // История Match растёт удвоением. Учитываем и старые массивы до сборки мусора.
         return UsesMatchModel(method)
-            ? BlockCodec.Decompress(payload, () => new MatchMixModel())
-            : BlockCodec.Decompress(payload, () => new ContextMixingModel());
+            ? BlockCodec.Decompress(
+                payload, () => new MatchMixModel(), length => MatchModelBytes + 4L * length, parallelLimit)
+            : BlockCodec.Decompress(
+                payload, () => new ContextMixingModel(), _ => ContextModelBytes, parallelLimit);
     }
 
     private static byte[] WithHeader(byte method, byte[] original, byte[] payload)
@@ -314,6 +354,17 @@ public static class ArchiveCodec
         BitConverter.TryWriteBytes(result.AsSpan(1), Crc32.Compute(original));
         payload.CopyTo(result, HeaderBytes);
         return result;
+    }
+
+    private static long MeasureDeflateSize(byte[] sample)
+    {
+        using var output = new MemoryStream();
+        using (var deflate = new DeflateStream(output, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            deflate.Write(sample);
+        }
+
+        return output.Length;
     }
 
     // Три кусочка: начало, середина и конец. Так проще заметить, если файл неоднороден

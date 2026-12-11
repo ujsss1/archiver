@@ -79,14 +79,13 @@ static class Codec
         return output;
     }
 
-    public static byte[] Decompress<TModel>(ReadOnlySpan<byte> archive, TModel model)
-        where TModel : IModel
+    internal static int ReadDecompressedLength(ReadOnlySpan<byte> archive, out int position)
     {
         // Битый архив может «заявить» любой размер: не даём ему выделить гигантский массив
         const long MaxLength = 1L << 30;
 
         var length = 0L;
-        var position = 0;
+        position = 0;
 
         for (var shift = 0; ; shift += 7)
         {
@@ -109,7 +108,13 @@ static class Codec
             throw new InvalidDataException($"Неправдоподобный размер файла в архиве: {length}");
         }
 
-        var result = new byte[length];
+        return (int)length;
+    }
+
+    public static void Decompress<TModel>(ReadOnlySpan<byte> archive, Span<byte> result, TModel model)
+        where TModel : IModel
+    {
+        var position = 0;
 
         var low = 0u;
         var high = 0xFFFFFFFFu;
@@ -120,7 +125,7 @@ static class Codec
             code = (code << 8) | (position < archive.Length ? archive[position++] : (byte)0);
         }
 
-        for (var index = 0L; index < length; index++)
+        for (var index = 0; index < result.Length; index++)
         {
             var value = 0;
 
@@ -146,8 +151,6 @@ static class Codec
 
             result[index] = (byte)value;
         }
-
-        return result;
     }
 }
 
@@ -386,7 +389,8 @@ static class BlockCodec
     }
 
     public static byte[] Decompress<TModel>(
-        ReadOnlyMemory<byte> payload, Func<TModel> newModel)
+        ReadOnlyMemory<byte> payload, Func<TModel> newModel,
+        Func<int, long> estimateModelBytes, int parallelLimit)
         where TModel : IModel
     {
         var position = 0;
@@ -397,10 +401,12 @@ static class BlockCodec
             throw new InvalidDataException($"Неправдоподобное число блоков: {blocks}");
         }
 
-        // Находим, где начинается каждый блок
+        // Проверяем границы и распакованные размеры блоков до запуска моделей
         var starts = new int[blocks];
         var lengths = new int[blocks];
         var sizes = new long[blocks - 1];
+        var outputOffsets = new int[blocks + 1];
+        var largestDecodedBlock = 0;
 
         for (var i = 0; i < blocks - 1; i++)
         {
@@ -416,34 +422,36 @@ static class BlockCodec
                 throw new InvalidDataException("Архив обрезан: блок выходит за конец данных");
             }
 
-            starts[i] = position;
-            lengths[i] = (int)length;
+            var decodedLength = Codec.ReadDecompressedLength(
+                payload.Span.Slice(position, (int)length), out var headerLength);
+            if (decodedLength > Array.MaxLength - outputOffsets[i])
+            {
+                throw new InvalidDataException("Неправдоподобный размер файла в архиве");
+            }
+
+            starts[i] = position + headerLength;
+            lengths[i] = (int)length - headerLength;
+            outputOffsets[i + 1] = outputOffsets[i] + decodedLength;
+            largestDecodedBlock = Math.Max(largestDecodedBlock, decodedLength);
             position += (int)length;
         }
 
-        var parts = new byte[blocks][];
-
-        Parallel.For(0, (int)blocks, i =>
+        var outputLength = outputOffsets[(int)blocks];
+        var availableForModels = Archiver.ArchiveCodec.DecompressionBudgetBytes - payload.Length - outputLength;
+        var bytesPerWorker = estimateModelBytes(largestDecodedBlock);
+        if (availableForModels < bytesPerWorker)
         {
-            parts[i] = Codec.Decompress(payload.Span.Slice(starts[i], lengths[i]), newModel());
+            throw new InvalidDataException("Для распаковки архива требуется слишком много памяти");
+        }
+
+        var parallelism = (int)Math.Min(parallelLimit, availableForModels / bytesPerWorker);
+        var result = new byte[outputLength];
+
+        Parallel.For(0, (int)blocks, new ParallelOptions { MaxDegreeOfParallelism = parallelism }, i =>
+        {
+            var output = result.AsSpan(outputOffsets[i], outputOffsets[i + 1] - outputOffsets[i]);
+            Codec.Decompress(payload.Span.Slice(starts[i], lengths[i]), output, newModel());
         });
-
-        // Склеиваем блоки обратно
-        var total = parts.Sum(part => (long)part.Length);
-
-        if (total > int.MaxValue)
-        {
-            throw new InvalidDataException("Неправдоподобный размер файла в архиве");
-        }
-
-        var result = new byte[total];
-        var offset = 0;
-
-        foreach (var part in parts)
-        {
-            part.CopyTo(result, offset);
-            offset += part.Length;
-        }
 
         return result;
     }
