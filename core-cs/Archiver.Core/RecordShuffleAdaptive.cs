@@ -1,0 +1,178 @@
+using System.Buffers.Binary;
+
+internal static class RecordShuffleAdaptive
+{
+    // [длина записи, 1 байт][маска полей с дельтами, 8 байт][столбцы][неполная запись]
+    private const int HeaderBytes = 1 + sizeof(ulong);
+    private const int MaxWidth = 64;
+    private const int MinProbeBytes = 64 * 1024;
+    private const int MaxProbeBytes = 128 * 1024;
+
+    public static byte[]? TryEncode(byte[] data)
+    {
+        if (data.Length < MinProbeBytes || data.Length > int.MaxValue - HeaderBytes)
+        {
+            return null;
+        }
+
+        ReadOnlySpan<byte> sample = data.AsSpan(0, Math.Min(data.Length, MaxProbeBytes));
+        var (rawBits, _) = Score(sample, 1);
+        var bestBits = rawBits - 0.20;
+        var bestWidth = 0;
+        var bestMask = 0UL;
+
+        for (var width = 2; width <= MaxWidth; width++)
+        {
+            var (bits, mask) = Score(sample, width);
+            if (bits < bestBits)
+            {
+                bestBits = bits;
+                bestWidth = width;
+                bestMask = mask;
+            }
+        }
+
+        if (bestWidth == 0)
+        {
+            return null;
+        }
+
+        var encoded = new byte[data.Length + HeaderBytes];
+        encoded[0] = (byte)bestWidth;
+        BinaryPrimitives.WriteUInt64LittleEndian(encoded.AsSpan(1), bestMask);
+        Transform(data, encoded.AsSpan(HeaderBytes), bestWidth, bestMask, encode: true);
+        return encoded;
+    }
+
+    private static (double Bits, ulong Mask) Score(ReadOnlySpan<byte> sample, int width)
+    {
+        Span<int> rawCounts = stackalloc int[256];
+        Span<int> deltaCounts = stackalloc int[256];
+        var rows = sample.Length / width;
+        var bits = 0.0;
+        var mask = 0UL;
+
+        for (var column = 0; column < width; column++)
+        {
+            rawCounts.Clear();
+            deltaCounts.Clear();
+            var previous = 0;
+            for (var row = 0; row < rows; row++)
+            {
+                var value = sample[row * width + column];
+                rawCounts[value]++;
+                deltaCounts[(value - previous) & 255]++;
+                previous = value;
+            }
+
+            var rawBits = Entropy(rawCounts, rows);
+            var deltaBits = Entropy(deltaCounts, rows);
+            if (width > 1 && deltaBits + 0.05 < rawBits)
+            {
+                bits += deltaBits;
+                mask |= 1UL << column;
+            }
+            else
+            {
+                bits += rawBits;
+            }
+        }
+
+        return (bits / width, mask);
+    }
+
+    private static double Entropy(ReadOnlySpan<int> counts, int total)
+    {
+        var sum = 0.0;
+        foreach (var count in counts)
+        {
+            if (count > 0)
+            {
+                sum += count * Math.Log2(count);
+            }
+        }
+
+        return Math.Log2(total) - sum / total;
+    }
+
+    // В пробу попадают начало, середина и конец каждого столбца.
+    public static byte[] TakeSample(byte[] encoded, int maxBytes)
+    {
+        if (encoded.Length <= maxBytes)
+        {
+            return encoded;
+        }
+
+        var width = encoded[0];
+        var rows = (encoded.Length - HeaderBytes) / width;
+        var sampleRows = (maxBytes - HeaderBytes) / width;
+        var edge = sampleRows / 3;
+        var middle = sampleRows - 2 * edge;
+        var sample = new byte[HeaderBytes + width * sampleRows];
+        encoded.AsSpan(0, HeaderBytes).CopyTo(sample);
+
+        for (var column = 0; column < width; column++)
+        {
+            var lane = encoded.AsSpan(HeaderBytes + column * rows, rows);
+            var target = sample.AsSpan(HeaderBytes + column * sampleRows, sampleRows);
+            lane[..edge].CopyTo(target);
+            lane.Slice((rows - middle) / 2, middle).CopyTo(target[edge..]);
+            lane[^edge..].CopyTo(target[(edge + middle)..]);
+        }
+
+        return sample;
+    }
+
+    public static byte[] Decode(byte[] encoded, long budget)
+    {
+        if (encoded.Length < HeaderBytes)
+        {
+            throw new InvalidDataException("Заголовок двоичных записей обрезан");
+        }
+
+        var width = encoded[0];
+        var mask = BinaryPrimitives.ReadUInt64LittleEndian(encoded.AsSpan(1));
+        var length = encoded.Length - HeaderBytes;
+        if (width < 2 || width > MaxWidth || length < 2 * width ||
+            (width < MaxWidth && mask >> width != 0) || (long)encoded.Length + length > budget)
+        {
+            throw new InvalidDataException("Некорректные параметры двоичных записей");
+        }
+
+        var decoded = new byte[length];
+        Transform(encoded.AsSpan(HeaderBytes), decoded, width, mask, encode: false);
+        return decoded;
+    }
+
+    private static void Transform(ReadOnlySpan<byte> source, Span<byte> target, int width, ulong mask, bool encode)
+    {
+        var rows = source.Length / width;
+        var grouped = 0;
+        for (var column = 0; column < width; column++)
+        {
+            var useDelta = (mask & (1UL << column)) != 0;
+            byte previous = 0;
+
+            for (var row = 0; row < rows; row++)
+            {
+                var position = row * width + column;
+                if (encode)
+                {
+                    var value = source[position];
+                    target[grouped] = useDelta ? unchecked((byte)(value - previous)) : value;
+                    previous = value;
+                }
+                else
+                {
+                    var value = source[grouped];
+                    target[position] = useDelta ? unchecked((byte)(value + previous)) : value;
+                    previous = target[position];
+                }
+
+                grouped++;
+            }
+        }
+
+        source[grouped..].CopyTo(target[grouped..]);
+    }
+}
