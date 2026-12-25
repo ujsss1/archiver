@@ -5,7 +5,7 @@ internal static class RecordShuffleAdaptive
     // [длина записи, 1 байт][маска полей с дельтами, 8 байт][столбцы][неполная запись]
     private const int HeaderBytes = 1 + sizeof(ulong);
     private const int MaxWidth = 64;
-    private const int MinProbeBytes = 64 * 1024;
+    private const int MinProbeBytes = 4 * 1024;
     private const int MaxProbeBytes = 128 * 1024;
 
     public static byte[]? TryEncode(byte[] data)
@@ -67,7 +67,10 @@ internal static class RecordShuffleAdaptive
 
             var rawBits = Entropy(rawCounts, rows);
             var deltaBits = Entropy(deltaCounts, rows);
-            if (width > 1 && deltaBits + 0.05 < rawBits)
+            // Старшие байты счётчика могут не меняться на короткой пробе.
+            var carry = column > 0 && rawBits < 1e-9 &&
+                ((mask >> (column - 1)) & 1) != 0;
+            if (width > 1 && (deltaBits + 0.05 < rawBits || carry))
             {
                 bits += deltaBits;
                 mask |= 1UL << column;

@@ -30,8 +30,8 @@ sealed class MatchMixModel : IModel
     private readonly uint[] hashes = new uint[HashedCount];
     private readonly int[] nibbleStarts = new int[HashedCount];
     private readonly int[] slots = new int[HashedCount];
-    private readonly int[] inputs = new int[InputCount];
-    private readonly int[] weights = new int[4 * 256 * InputCount];
+    private readonly int[] inputs = new int[Fast.MixerWidth];
+    private readonly int[] weights = new int[4 * 256 * Fast.MixerWidth];
     private readonly int[] matchTable = new int[1 << MatchTableBits];
 
     private byte[] buffer = new byte[1 << 20];
@@ -47,40 +47,100 @@ sealed class MatchMixModel : IModel
     private int mixedProbability = 2048;
     private int weightStart;
 
-    public MatchMixModel()
+    private readonly bool bitContexts;
+    private int recent;
+
+    private readonly bool adaptiveJpeg;
+
+    private readonly bool enhanced;
+    private readonly uint[] distant;
+    private readonly int[] extraWeights;
+    private int distantSlot, extraStart;
+
+    public MatchMixModel(bool bitContexts = false, bool adaptiveJpeg = false, bool enhanced = false)
     {
+        this.enhanced = enhanced;
+        distant = enhanced ? new uint[256 * 256] : [];
+        extraWeights = enhanced ? new int[weights.Length] : [];
+        if (enhanced) Array.Fill(distant, CounterStart);
+        this.bitContexts = bitContexts;
+        this.adaptiveJpeg = adaptiveJpeg;
         Array.Fill(counters, CounterStart);
         Array.Fill(order0, CounterStart);
         Array.Fill(matchCounters, CounterStart);
-        Array.Fill(weights, 14000);
+        if (!adaptiveJpeg) Array.Fill(weights, 14000);
         FindNibbleStarts();
     }
 
     public int Predict()
     {
         // Здесь и ниже Fast.At — доступ без проверки границ: все индексы берутся по маске таблиц
-        for (var i = 0; i < HashedCount; i++)
+        // Независимые адреса пяти контекстов.
+        var s0 = Fast.At(nibbleStarts, 0) + partialNibble;
+        var s1 = Fast.At(nibbleStarts, 1) + partialNibble;
+        var s2 = Fast.At(nibbleStarts, 2) + partialNibble;
+        var s3 = Fast.At(nibbleStarts, 3) + partialNibble;
+        var s4 = Fast.At(nibbleStarts, 4) + partialNibble;
+        if (bitContexts)
         {
-            var slot = Fast.At(nibbleStarts, i) + partialNibble;
-            Fast.At(slots, i) = slot;
-            Fast.At(inputs, i) = Fast.At(StretchTable, (int)(Fast.At(counters, slot) >> 20));
+            s0 = recent & 0xFF;
+            s1 = (1 << TableBits) + (recent & 0xFFF);
+            s2 = (2 << TableBits) + (recent & 0x7FFF);
+            s3 = (3 << TableBits) + (recent & 0x3FFFF);
+            s4 = (4 << TableBits) + (recent & 0x3FFFFF);
         }
+
+        // Читаем счётчики до обращения к StretchTable.
+        var p0 = (int)(Fast.At(counters, s0) >> 20);
+        var p1 = (int)(Fast.At(counters, s1) >> 20);
+        var p2 = (int)(Fast.At(counters, s2) >> 20);
+        var p3 = (int)(Fast.At(counters, s3) >> 20);
+        var p4 = (int)(Fast.At(counters, s4) >> 20);
+
+        // Сохраняем адреса для последующего обучения.
+        Fast.At(slots, 0) = s0;
+        Fast.At(slots, 1) = s1;
+        Fast.At(slots, 2) = s2;
+        Fast.At(slots, 3) = s3;
+        Fast.At(slots, 4) = s4;
+
+        Fast.At(inputs, 0) = Fast.At(StretchTable, p0);
+        Fast.At(inputs, 1) = Fast.At(StretchTable, p1);
+        Fast.At(inputs, 2) = Fast.At(StretchTable, p2);
+        Fast.At(inputs, 3) = Fast.At(StretchTable, p3);
+        Fast.At(inputs, 4) = Fast.At(StretchTable, p4);
 
         Fast.At(inputs, HashedCount) = Fast.At(StretchTable, (int)(Fast.At(order0, partialByte) >> 20));
         Fast.At(inputs, HashedCount + 1) = PredictFromMatch();
 
         var lengthGroup = matchLength == 0 ? 0 : matchLength < 16 ? 1 : matchLength < 32 ? 2 : 3;
-        weightStart = (lengthGroup * 256 + partialByte) * InputCount;
+        var group = bitContexts ? recent & 31 : partialByte;
+        if (adaptiveJpeg)
+        {
+            // Учитываем, сколько наблюдений есть у длинного и короткого контекстов.
+            group = System.Numerics.BitOperations.Log2(1 + (counters[s4] & 127)) * 16
+                + System.Numerics.BitOperations.Log2(1 + (counters[s2] & 127));
+        }
+        weightStart = (lengthGroup * 256 + group) * Fast.MixerWidth;
+        if (enhanced)
+        {
+            distantSlot = (int)((history >> 24) & 255) * 256 + partialByte;
+            inputs[InputCount] = StretchTable[distant[distantSlot] >> 20];
+            extraStart = (lengthGroup * 256 + (int)(history & 255)) * Fast.MixerWidth;
+        }
 
         var sum = 0L;
 
-        for (var i = 0; i < InputCount; i++)
+        var count = enhanced ? InputCount + 1 : InputCount;
+        for (var i = 0; i < count; i++)
         {
-            sum += (long)Fast.At(weights, weightStart + i) * Fast.At(inputs, i);
+            int weight = Fast.At(weights, weightStart + i);
+            if (enhanced) weight += extraWeights[extraStart + i];
+            sum += (long)weight * Fast.At(inputs, i);
         }
 
         var stretched = (int)Math.Clamp(sum >> 16, -2047L, 2047L);
-        mixedProbability = Math.Clamp(Fast.At(SquashTable, stretched + 2048), 1, 4095);
+        mixedProbability = Fast.At(SquashTable, stretched + 2048);
         return mixedProbability << 4;
     }
 
@@ -93,16 +153,17 @@ sealed class MatchMixModel : IModel
             return 0;
         }
 
-        var expectedByte = buffer[matchPointer] | 256;
+        var expectedPrefix =
+            (buffer[matchPointer] | 256) >> (7 - bitCount);
 
         // Уже известные биты текущего байта разошлись с повтором: совпадение закончилось
-        if ((expectedByte >> (8 - bitCount)) != partialByte)
+        if ((expectedPrefix >> 1) != partialByte)
         {
             matchLength = 0;
             return 0;
         }
 
-        var expectedBit = (expectedByte >> (7 - bitCount)) & 1;
+        var expectedBit = expectedPrefix & 1;
         matchSlot = MatchLengthGroup(matchLength) * 2 + expectedBit;
         return Fast.At(StretchTable, (int)(Fast.At(matchCounters, matchSlot) >> 20));
     }
@@ -122,10 +183,13 @@ sealed class MatchMixModel : IModel
     {
         var error = (bit << 12) - mixedProbability;
 
-        for (var i = 0; i < InputCount; i++)
+        if (enhanced)
         {
-            Fast.At(weights, weightStart + i) += (Fast.At(inputs, i) * error) >> 10;
+            error >>= 1;
+            Fast.UpdateWeights(extraWeights, extraStart, inputs, InputCount + 1, error);
+            UpdateCounter(ref distant[distantSlot], bit);
         }
+        Fast.UpdateWeights(weights, weightStart, inputs, enhanced ? InputCount + 1 : InputCount, error);
 
         for (var i = 0; i < HashedCount; i++)
         {
@@ -139,6 +203,7 @@ sealed class MatchMixModel : IModel
             UpdateCounter(ref Fast.At(matchCounters, matchSlot), bit);
         }
 
+        if (bitContexts) recent = (recent << 1) | bit;
         partialByte = partialByte * 2 + bit;
         partialNibble = partialNibble * 2 + bit;
         bitCount++;
@@ -160,17 +225,16 @@ sealed class MatchMixModel : IModel
 
     // В старших 22 битах вероятность единицы, в младших 10 число наблюдений.
     // Чем больше наблюдений, тем меньше шаг: 1, 1/2, 1/3... до предела CounterLimit.
-    private static void UpdateCounter(ref uint counter, int bit)
+    private void UpdateCounter(ref uint counter, int bit)
     {
         var count = (int)(counter & 1023);
         var probability = (int)(counter >> 10);
 
-        if (count < CounterLimit)
-        {
-            counter++;
-        }
+        var increment = count < (adaptiveJpeg ? 15 : enhanced ? 31 : CounterLimit) ? 1u : 0u;
+        var delta = (uint)((((bit << 22) - probability) >> 3)
+            * Fast.At(RateTable, count));
 
-        counter += (uint)((((bit << 22) - probability) >> 3) * Fast.At(RateTable, count)) & 0xFFFFFC00u;
+        counter += (delta & 0xFFFFFC00u) + increment;
     }
 
     private void FinishByte(byte value)
@@ -265,7 +329,9 @@ sealed class MatchMixModel : IModel
 
         for (var i = 0; i < table.Length; i++)
         {
-            table[i] = (int)(4096 / (1 + Math.Exp(-(i - 2048) / 256.0)));
+            table[i] = Math.Clamp(
+                (int)(4096 / (1 + Math.Exp(-(i - 2048) / 256.0))),
+                1, 4095);
         }
 
         return table;

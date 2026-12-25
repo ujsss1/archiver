@@ -7,6 +7,23 @@ internal static class CsvIntegerColumn
     // [ширина, 1 байт][начальное значение, 4 байта][упакованные значения или шаг]
     private const byte Progression = byte.MaxValue;
     private const byte Cycle = byte.MaxValue - 1;
+    private const byte Grouped = byte.MaxValue - 2;
+
+    private static (int Count, byte Bits) GroupSize(ulong radix)
+    {
+        int count = 1, best = 1;
+        ulong range = radix;
+        int bits = BitOperations.Log2(range - 1) + 1;
+        while (range <= (1UL << 56) / radix)
+        {
+            range *= radix;
+            count++;
+            int next = BitOperations.Log2(range - 1) + 1;
+            if (next * best < bits * count)
+                (best, bits) = (count, next);
+        }
+        return (best, (byte)bits);
+    }
     private const int MaxCycleLength = 4096;
 
     public static bool Write(BinaryWriter writer, ReadOnlySpan<uint> values)
@@ -59,8 +76,21 @@ internal static class CsvIntegerColumn
             return true;
         }
 
-        writer.Write(width);
+        int group = 1;
+        ulong radix = (ulong)max - min + 1;
+        if (width > 0 && radix <= uint.MaxValue)
+        {
+            var (count, bitsPerGroup) = GroupSize(radix);
+            long groups = (values.Length + (long)count - 1) / count;
+            if (4 + (groups * bitsPerGroup + 7) / 8 < packedBytes)
+            {
+                group = count;
+                width = bitsPerGroup;
+            }
+        }
+        writer.Write(group == 1 ? width : Grouped);
         writer.Write(min);
+        if (group > 1) writer.Write((uint)radix);
 
         if (width == 0)
         {
@@ -69,9 +99,12 @@ internal static class CsvIntegerColumn
 
         ulong buffer = 0;
         var bits = 0;
-        foreach (var value in values)
+        for (int i = 0; i < values.Length; i += group)
         {
-            buffer |= (ulong)(value - min) << bits;
+            ulong code = 0;
+            for (int j = Math.Min(group, values.Length - i) - 1; j >= 0; j--)
+                code = code * radix + (values[i + j] - min);
+            buffer |= code << bits;
             bits += width;
 
             while (bits >= 8)
@@ -183,7 +216,17 @@ internal static class CsvIntegerColumn
             return;
         }
 
-        if (width > 32)
+        int group = 1;
+        ulong radix = 0;
+        if (width == Grouped)
+        {
+            radix = reader.ReadUInt32();
+            if (radix < 2 || first + radix - 1 > uint.MaxValue)
+                throw new InvalidDataException("Неверный диапазон группы CSV");
+            (group, width) = GroupSize(radix);
+            if (group == 1) throw new InvalidDataException("Неверная группа CSV");
+        }
+        else if (width > 32)
         {
             throw new InvalidDataException("Некорректная ширина числового столбца");
         }
@@ -198,7 +241,7 @@ internal static class CsvIntegerColumn
         var bits = 0;
         var mask = (1UL << width) - 1;
 
-        for (var index = 0; index < values.Length; index++)
+        for (var index = 0; index < values.Length; index += group)
         {
             while (bits < width)
             {
@@ -206,13 +249,22 @@ internal static class CsvIntegerColumn
                 bits += 8;
             }
 
-            var value = first + (buffer & mask);
-            if (value > uint.MaxValue)
+            var code = buffer & mask;
+            if (group == 1)
             {
-                throw new InvalidDataException("Переполнение числа в столбце CSV");
+                if (first + code > uint.MaxValue)
+                    throw new InvalidDataException("Переполнение числа в столбце CSV");
+                values[index] = (uint)(first + code);
             }
-
-            values[index] = (uint)value;
+            else
+            {
+                for (int j = 0; j < Math.Min(group, values.Length - index); j++)
+                {
+                    values[index + j] = (uint)(first + code % radix);
+                    code /= radix;
+                }
+                if (code != 0) throw new InvalidDataException("Лишние данные в группе CSV");
+            }
             buffer >>= width;
             bits -= width;
         }
