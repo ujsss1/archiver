@@ -188,6 +188,12 @@ public static class ArchiveCodec
             default:
                 candidates.Add((MatchMethod, data));
                 candidates.Add((ContextMethod, data));
+                // В логах и таблицах фиксированной ширины совпадают позиции полей.
+                if (kind == FileKind.Text && options.UseFilters &&
+                    RecordShuffleAdaptive.TryEncode(data) is { } records)
+                {
+                    candidates.Add((MatchAdaptiveRecordsMethod, records));
+                }
                 break;
         }
 
@@ -356,8 +362,54 @@ public static class ArchiveCodec
             }
         }
 
+        // Восьмой ноль обозначает прогноз по коэффициентам соседних блоков JPEG.
+        if ((bestMethod == JpegMethod || bestMethod == MatchAdaptiveRecordsMethod) && blocks == 1)
+        {
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+            var limit = LimitBaseSeconds + LimitSecondsPerMegabyte * data.Length / 1_000_000.0;
+            var budget = Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+            var free = budget - (512L << 20) - GC.GetTotalMemory(false);
+            var extra = bestMethod == JpegMethod ? 31L << 20 : 6L << 20;
+            if (3 * elapsed < 0.75 * limit && free > MatchModelBytes + extra + 8L * data.Length)
+            {
+                if (bestMethod == JpegMethod)
+                {
+                    var second = BlockCodec.Compress(bestData, 1,
+                        () => new MatchMixModel(true, true, scanJpeg: true, jointJpeg: true,
+                            spatialJpeg: true, coefficientJpeg: true, edgeJpeg: true,
+                            directionalJpeg: true, linkedJpeg: true));
+                    if (second.Length + 7 < payload.Length) payload = [0, 0, 0, 0, 0, 0, 0, .. second];
+                }
+                else
+                {
+                    var records = RecordShuffleAdaptive.EncodeWithBorrow(data, bestData);
+                    var second = CompressBlocks(records, 1, bestMethod, false);
+                    if (second.Length < payload.Length) payload = second;
+                }
+            }
+        }
+
         // Ноль перед числом блоков обозначает обновлённую модель.
         if (bestMethod == JpegMethod || best >= originalCount) payload = [0, .. payload];
+
+        if (bestMethod == MatchMethod && blocks == 1)
+        {
+            bool png = options.UseFilters && data.AsSpan(0, Math.Min(data.Length, 64))
+                .IndexOf((ReadOnlySpan<byte>)[137, 80, 78, 71, 13, 10, 26, 10]) >= 0;
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+            var limit = LimitBaseSeconds + LimitSecondsPerMegabyte * data.Length / 1_000_000.0;
+            var budget = Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+            var free = budget - (512L << 20) - GC.GetTotalMemory(false);
+            if (3 * elapsed < 0.75 * limit && free > MatchModelBytes + 9L * data.Length)
+            {
+                var input = png ? (byte[])data.Clone() : data;
+                if (png) ReverseBits(input);
+                var second = BlockCodec.Compress(input, 1,
+                    () => new MatchMixModel(png, png, enhanced: true, tuned: true));
+                if (second.Length + (png ? 3 : 2) < payload.Length)
+                    payload = png ? [0, 0, 0, .. second] : [0, 0, .. second];
+            }
+        }
 
         if (packedCsv is not null && packedCsv.Length < payload.Length)
         {
@@ -507,7 +559,7 @@ public static class ArchiveCodec
             MatchCsvDeltaMethod => "числовые дельты CSV + CM match",
             PackedCsvMethod => "битовая упаковка целых чисел CSV",
             PackedCsvCyclesMethod => "битовая упаковка целых чисел CSV с циклами",
-            MatchAdaptiveRecordsMethod => "двоичные записи с подбором длины и дельтами + CM match",
+            MatchAdaptiveRecordsMethod => "записи с подбором длины и дельтами + CM match",
             MatchCsvDerivedTotalMethod => "вычисляемый столбец total в CSV + CM match",
             PackedSalesMethod => "смешанная битовая упаковка таблиц продаж",
             PrefixedCsvMethod => "CSV с префиксом 16 байт",
@@ -549,19 +601,58 @@ public static class ArchiveCodec
             : BlockCodec.Compress(data, blocks, () => new ContextMixingModel());
     }
 
+    private static void ReverseBits(byte[] data)
+    {
+        for (int i = 0; i < data.Length; i++)
+        {
+            int x = data[i];
+            x = ((x & 0x55) << 1) | ((x >> 1) & 0x55);
+            x = ((x & 0x33) << 2) | ((x >> 2) & 0x33);
+            data[i] = (byte)(((x & 15) << 4) | (x >> 4));
+        }
+    }
+
     private static byte[] DecompressBlocks(ReadOnlyMemory<byte> payload, byte method)
     {
         var parallelLimit = Math.Min(MaxBlocks, Environment.ProcessorCount);
         var marked = !payload.IsEmpty && payload.Span[0] == 0;
         var adaptive = marked && method == JpegMethod;
         var enhanced = marked && (method is MatchMethod or MatchX86Method);
+        var scanJpeg = adaptive && payload.Length > 1 && payload.Span[1] == 0;
         if (adaptive || enhanced) payload = payload[1..];
+        if (method == MatchMethod && enhanced && !payload.IsEmpty && payload.Span[0] == 0)
+        {
+            payload = payload[1..];
+            bool png = !payload.IsEmpty && payload.Span[0] == 0;
+            if (png) payload = payload[1..];
+            var decoded = BlockCodec.Decompress(payload,
+                () => new MatchMixModel(png, png, enhanced: true, tuned: true),
+                length => MatchModelBytes + 4L * length, parallelLimit);
+            if (png) ReverseBits(decoded);
+            return decoded;
+        }
+        if (scanJpeg) payload = payload[1..];
+        var jointJpeg = scanJpeg && !payload.IsEmpty && payload.Span[0] == 0;
+        if (jointJpeg) payload = payload[1..];
+        var spatialJpeg = jointJpeg && !payload.IsEmpty && payload.Span[0] == 0;
+        if (spatialJpeg) payload = payload[1..];
+        var coefficientJpeg = spatialJpeg && !payload.IsEmpty && payload.Span[0] == 0;
+        if (coefficientJpeg) payload = payload[1..];
+        var edgeJpeg = coefficientJpeg && !payload.IsEmpty && payload.Span[0] == 0;
+        if (edgeJpeg) payload = payload[1..];
+        var directionalJpeg = edgeJpeg && !payload.IsEmpty && payload.Span[0] == 0;
+        if (directionalJpeg) payload = payload[1..];
+        var linkedJpeg = directionalJpeg && !payload.IsEmpty && payload.Span[0] == 0;
+        if (linkedJpeg) payload = payload[1..];
+        long extra = linkedJpeg ? 31L << 20 : directionalJpeg ? 23L << 20 : scanJpeg ? 6L << 20 : 0L;
 
         // История Match растёт удвоением. Учитываем и старые массивы до сборки мусора.
         return UsesMatchModel(method)
             ? BlockCodec.Decompress(
-                payload, () => new MatchMixModel(method == JpegMethod, adaptive, enhanced),
-                length => MatchModelBytes + 4L * length, parallelLimit)
+                payload, () => new MatchMixModel(method == JpegMethod, adaptive, enhanced, scanJpeg,
+                    jointJpeg, spatialJpeg, coefficientJpeg: coefficientJpeg, edgeJpeg: edgeJpeg,
+                    directionalJpeg: directionalJpeg, linkedJpeg: linkedJpeg),
+                length => MatchModelBytes + extra + 4L * length, parallelLimit)
             : BlockCodec.Decompress(
                 payload, () => new ContextMixingModel(), _ => ContextModelBytes, parallelLimit);
     }
