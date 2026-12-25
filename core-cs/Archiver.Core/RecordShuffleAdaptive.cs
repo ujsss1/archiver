@@ -5,7 +5,7 @@ internal static class RecordShuffleAdaptive
     // [длина записи, 1 байт][маска полей с дельтами, 8 байт][столбцы][неполная запись]
     private const int HeaderBytes = 1 + sizeof(ulong);
     private const int MaxWidth = 64;
-    private const int MinProbeBytes = 64 * 1024;
+    private const int MinProbeBytes = 4 * 1024;
     private const int MaxProbeBytes = 128 * 1024;
 
     public static byte[]? TryEncode(byte[] data)
@@ -67,7 +67,10 @@ internal static class RecordShuffleAdaptive
 
             var rawBits = Entropy(rawCounts, rows);
             var deltaBits = Entropy(deltaCounts, rows);
-            if (width > 1 && deltaBits + 0.05 < rawBits)
+            // Старшие байты счётчика могут не меняться на короткой пробе.
+            var carry = column > 0 && rawBits < 1e-9 &&
+                ((mask >> (column - 1)) & 1) != 0;
+            if (width > 1 && (deltaBits + 0.05 < rawBits || carry))
             {
                 bits += deltaBits;
                 mask |= 1UL << column;
@@ -123,6 +126,35 @@ internal static class RecordShuffleAdaptive
         return sample;
     }
 
+    public static byte[] EncodeWithBorrow(byte[] data, byte[] original)
+    {
+        var result = (byte[])original.Clone();
+        result[0] |= 128;
+        TransformBorrow(data, result.AsSpan(HeaderBytes), original[0],
+            BinaryPrimitives.ReadUInt64LittleEndian(original.AsSpan(1)), true);
+        return result;
+    }
+
+    private static void TransformBorrow(ReadOnlySpan<byte> source, Span<byte> target,
+        int width, ulong mask, bool encode)
+    {
+        int rows = source.Length / width;
+        for (int row = 0; row < rows; row++)
+        {
+            int borrow = 0;
+            for (int col = 0; col < width; col++)
+            {
+                int p = row * width + col, q = col * rows + row;
+                bool delta = row > 0 && (mask & (1UL << col)) != 0;
+                int previous = delta ? (encode ? source[p - width] : target[p - width]) + borrow : 0;
+                int value = encode ? source[p] - previous : source[q] + previous;
+                target[encode ? q : p] = unchecked((byte)value);
+                borrow = (uint)value > 255 ? 1 : 0;
+            }
+        }
+        source[(rows * width)..].CopyTo(target[(rows * width)..]);
+    }
+
     public static byte[] Decode(byte[] encoded, long budget)
     {
         if (encoded.Length < HeaderBytes)
@@ -130,7 +162,7 @@ internal static class RecordShuffleAdaptive
             throw new InvalidDataException("Заголовок двоичных записей обрезан");
         }
 
-        var width = encoded[0];
+        var width = encoded[0] & 127;
         var mask = BinaryPrimitives.ReadUInt64LittleEndian(encoded.AsSpan(1));
         var length = encoded.Length - HeaderBytes;
         if (width < 2 || width > MaxWidth || length < 2 * width ||
@@ -140,7 +172,10 @@ internal static class RecordShuffleAdaptive
         }
 
         var decoded = new byte[length];
-        Transform(encoded.AsSpan(HeaderBytes), decoded, width, mask, encode: false);
+        if (encoded[0] >= 128)
+            TransformBorrow(encoded.AsSpan(HeaderBytes), decoded, width, mask, false);
+        else
+            Transform(encoded.AsSpan(HeaderBytes), decoded, width, mask, encode: false);
         return decoded;
     }
 

@@ -3,6 +3,7 @@
 // при ошибке здесь не будет исключения, программа молча прочитает или испортит чужую память.
 
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using System.Runtime.InteropServices;
 
 // Контрольная сумма CRC32: если в архиве изменится хоть один бит, сумма почти наверняка станет другой
@@ -45,6 +46,33 @@ static class Crc32
 
 static class Fast
 {
+    public const int MixerWidth = 8;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void UpdateWeights(
+        int[] weights, int start,
+        int[] inputs, int count, int error)
+    {
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var x = Vector256.Create<int>(inputs);
+            var w = Vector256.Create<int>(weights, start);
+
+            var delta = Vector256.ShiftRightArithmetic(
+                Vector256.Multiply(x, error), 10);
+
+            Vector256.Add(w, delta).CopyTo(weights, start);
+            return;
+        }
+
+        // Обычное вычисление без аппаратного SIMD.
+        for (var i = 0; i < count; i++)
+        {
+            At(weights, start + i) +=
+                (At(inputs, i) * error) >> 10;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ref T At<T>(T[] array, int index)
     {

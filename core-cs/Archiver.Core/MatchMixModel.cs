@@ -25,13 +25,15 @@ sealed class MatchMixModel : IModel
 
     // Все контекстные счётчики в одном массиве: у каждого контекста свой участок
     private readonly uint[] counters = new uint[HashedCount << TableBits];
-    private readonly uint[] order0 = new uint[256];
-    private readonly uint[] matchCounters = new uint[64 * 2];
+    private readonly uint[] order0;
+    private readonly uint[] matchCounters;
+    private int orderSlot;
+    private readonly bool linkedJpeg;
     private readonly uint[] hashes = new uint[HashedCount];
     private readonly int[] nibbleStarts = new int[HashedCount];
     private readonly int[] slots = new int[HashedCount];
-    private readonly int[] inputs = new int[InputCount];
-    private readonly int[] weights = new int[4 * 256 * InputCount];
+    private readonly int[] inputs = new int[Fast.MixerWidth];
+    private readonly int[] weights = new int[4 * 256 * Fast.MixerWidth];
     private readonly int[] matchTable = new int[1 << MatchTableBits];
 
     private byte[] buffer = new byte[1 << 20];
@@ -47,40 +49,178 @@ sealed class MatchMixModel : IModel
     private int mixedProbability = 2048;
     private int weightStart;
 
-    public MatchMixModel()
+    private readonly bool bitContexts;
+    private int recent;
+    private readonly JpegScan? scan;
+    private readonly bool jointJpeg;
+    private readonly bool spatialJpeg;
+    private readonly bool coefficientJpeg;
+    private readonly bool edgeJpeg;
+    private readonly bool directionalJpeg;
+
+    private readonly bool adaptiveJpeg;
+
+    private readonly bool enhanced;
+    private readonly bool tuned;
+    private readonly uint[] distant;
+    private readonly int[] extraWeights;
+    private int distantSlot, extraStart;
+
+    public MatchMixModel(bool bitContexts = false, bool adaptiveJpeg = false, bool enhanced = false,
+        bool scanJpeg = false, bool jointJpeg = false, bool spatialJpeg = false,
+        bool tuned = false, bool coefficientJpeg = false, bool edgeJpeg = false,
+        bool directionalJpeg = false, bool linkedJpeg = false)
     {
+        this.linkedJpeg = linkedJpeg;
+        order0 = new uint[linkedJpeg ? 1 << 20 : 256];
+        matchCounters = new uint[linkedJpeg ? 1 << 20 : 64 * 2];
+        this.directionalJpeg = directionalJpeg;
+        enhanced |= directionalJpeg;
+        this.edgeJpeg = edgeJpeg;
+        this.coefficientJpeg = coefficientJpeg;
+        this.tuned = tuned;
+        this.spatialJpeg = spatialJpeg;
+        this.jointJpeg = jointJpeg;
+        if (scanJpeg) scan = new JpegScan(linkedJpeg);
+        this.enhanced = enhanced;
+        distant = enhanced ? new uint[directionalJpeg ? 1 << TableBits : 256 * 256] : [];
+        extraWeights = enhanced ? new int[weights.Length] : [];
+        if (enhanced) Array.Fill(distant, CounterStart);
+        this.bitContexts = bitContexts;
+        this.adaptiveJpeg = adaptiveJpeg;
         Array.Fill(counters, CounterStart);
         Array.Fill(order0, CounterStart);
         Array.Fill(matchCounters, CounterStart);
-        Array.Fill(weights, 14000);
+        if (!adaptiveJpeg) Array.Fill(weights, 14000);
         FindNibbleStarts();
     }
 
     public int Predict()
     {
         // Здесь и ниже Fast.At — доступ без проверки границ: все индексы берутся по маске таблиц
-        for (var i = 0; i < HashedCount; i++)
+        // Независимые адреса пяти контекстов.
+        var s0 = Fast.At(nibbleStarts, 0) + partialNibble;
+        var s1 = Fast.At(nibbleStarts, 1) + partialNibble;
+        var s2 = Fast.At(nibbleStarts, 2) + partialNibble;
+        var s3 = Fast.At(nibbleStarts, 3) + partialNibble;
+        var s4 = Fast.At(nibbleStarts, 4) + partialNibble;
+        if (bitContexts)
         {
-            var slot = Fast.At(nibbleStarts, i) + partialNibble;
-            Fast.At(slots, i) = slot;
-            Fast.At(inputs, i) = Fast.At(StretchTable, (int)(Fast.At(counters, slot) >> 20));
+            s0 = recent & 0xFF;
+            s1 = (1 << TableBits) + (recent & 0xFFF);
+            s2 = (2 << TableBits) + (recent & 0x7FFF);
+            s3 = (3 << TableBits) + (recent & 0x3FFFF);
+            s4 = (4 << TableBits) + (recent & 0x3FFFFF);
         }
 
-        Fast.At(inputs, HashedCount) = Fast.At(StretchTable, (int)(Fast.At(order0, partialByte) >> 20));
+        if (scan is { Active: true })
+        {
+            const int mask = (1 << TableBits) - 1;
+            int x = scan.Key;
+            if (jointJpeg) s0 = (x * 997 + scan.Index * 256 + scan.Last) & mask;
+            s1 = (1 << TableBits) + (x & mask);
+            s2 = (2 << TableBits) + ((x * 67 + scan.Index) & mask);
+            s3 = (3 << TableBits) + ((x * 257 + scan.Last) & mask);
+            int prior = spatialJpeg ? scan.Neighbors : scan.Prior;
+            s4 = (4 << TableBits) + (unchecked(x * 8191 + scan.Index * 65 + prior) & mask);
+            if (coefficientJpeg)
+            {
+                int key = unchecked(x * 8191);
+                s1 = (1 << TableBits) + (unchecked(key + scan.Index * 128 + scan.Bucket) & mask);
+                s4 = (4 << TableBits) + (unchecked(key + scan.Index * 256 + prior / 2 * 32 + scan.Local) & mask);
+                if (edgeJpeg && (scan.Sign || !scan.Value))
+                {
+                    int p = scan.Sign ? scan.Prediction : Math.Abs(scan.Prediction);
+                    s3 = (3 << TableBits) + ((x * 997 + scan.Index * 64 + p) & mask);
+                    if (scan.Sign) s1 = (1 << TableBits) + ((x * 257 + p) & mask);
+                }
+                if (directionalJpeg)
+                {
+                    if (scan.Sign)
+                        s0 = (x * 997 + scan.Fine * 64 + scan.Index) & mask;
+                    else if (scan.Value)
+                        s3 = (3 << TableBits) + ((x * 997 + Math.Abs(scan.Fine) * 256 + scan.Local) & mask);
+                }
+            }
+        }
+        // Читаем счётчики до обращения к StretchTable.
+        var p0 = (int)(Fast.At(counters, s0) >> 20);
+        var p1 = (int)(Fast.At(counters, s1) >> 20);
+        var p2 = (int)(Fast.At(counters, s2) >> 20);
+        var p3 = (int)(Fast.At(counters, s3) >> 20);
+        var p4 = (int)(Fast.At(counters, s4) >> 20);
+
+        // Сохраняем адреса для последующего обучения.
+        Fast.At(slots, 0) = s0;
+        Fast.At(slots, 1) = s1;
+        Fast.At(slots, 2) = s2;
+        Fast.At(slots, 3) = s3;
+        Fast.At(slots, 4) = s4;
+
+        Fast.At(inputs, 0) = Fast.At(StretchTable, p0);
+        Fast.At(inputs, 1) = Fast.At(StretchTable, p1);
+        Fast.At(inputs, 2) = Fast.At(StretchTable, p2);
+        Fast.At(inputs, 3) = Fast.At(StretchTable, p3);
+        Fast.At(inputs, 4) = Fast.At(StretchTable, p4);
+
+        orderSlot = partialByte;
         Fast.At(inputs, HashedCount + 1) = PredictFromMatch();
+        if (linkedJpeg && scan is { Active: true })
+        {
+            int key = unchecked(scan.Key * 8191);
+            orderSlot = unchecked(key + scan.Index * 256 + scan.Bucket * 16 + Math.Abs(scan.Fine))
+                & (order0.Length - 1);
+            matchSlot = unchecked(key + scan.Index * 1024 + scan.Bucket * 32 + scan.Other)
+                & (matchCounters.Length - 1);
+            inputs[HashedCount + 1] = StretchTable[matchCounters[matchSlot] >> 20];
+        }
+        Fast.At(inputs, HashedCount) = Fast.At(StretchTable, (int)(Fast.At(order0, orderSlot) >> 20));
 
         var lengthGroup = matchLength == 0 ? 0 : matchLength < 16 ? 1 : matchLength < 32 ? 2 : 3;
-        weightStart = (lengthGroup * 256 + partialByte) * InputCount;
+        var group = bitContexts ? recent & 31 : partialByte;
+        if (scan is { Active: true })
+            group = scan.Group * 16 + System.Numerics.BitOperations.Log2(1 + (counters[s2] & 15));
+        else if (adaptiveJpeg)
+        {
+            // Учитываем, сколько наблюдений есть у длинного и короткого контекстов.
+            group = System.Numerics.BitOperations.Log2(1 + (counters[s4] & 127)) * 16
+                + System.Numerics.BitOperations.Log2(1 + (counters[s2] & 127));
+        }
+        weightStart = (lengthGroup * 256 + group) * Fast.MixerWidth;
+        if (enhanced)
+        {
+            int context = (int)(history & 255);
+            distantSlot = (int)((history >> 24) & 255) * 256 + partialByte;
+            if (directionalJpeg)
+            {
+                context = 0;
+                distantSlot = partialByte;
+                if (scan is { Active: true })
+                {
+                    int pair = scan.Sign
+                        ? scan.Horizontal * 64 + scan.Vertical
+                        : Math.Abs(scan.Horizontal) * 32 + Math.Abs(scan.Vertical);
+                    distantSlot = (scan.Key * 997 + scan.Index * 4096 + pair) & (distant.Length - 1);
+                    int category = scan.Sign ? 15 : scan.Value ? 14 : scan.Bucket % 14;
+                    context = (scan.Index / 4 + 16 * category) & 255;
+                }
+            }
+            inputs[InputCount] = StretchTable[distant[distantSlot] >> 20];
+            extraStart = (lengthGroup * 256 + context) * Fast.MixerWidth;
+        }
 
         var sum = 0L;
 
-        for (var i = 0; i < InputCount; i++)
+        var count = enhanced ? InputCount + 1 : InputCount;
+        for (var i = 0; i < count; i++)
         {
-            sum += (long)Fast.At(weights, weightStart + i) * Fast.At(inputs, i);
+            int weight = Fast.At(weights, weightStart + i);
+            if (enhanced) weight += extraWeights[extraStart + i];
+            sum += (long)weight * Fast.At(inputs, i);
         }
 
         var stretched = (int)Math.Clamp(sum >> 16, -2047L, 2047L);
-        mixedProbability = Math.Clamp(Fast.At(SquashTable, stretched + 2048), 1, 4095);
+        mixedProbability = Fast.At(SquashTable, stretched + 2048);
         return mixedProbability << 4;
     }
 
@@ -93,16 +233,17 @@ sealed class MatchMixModel : IModel
             return 0;
         }
 
-        var expectedByte = buffer[matchPointer] | 256;
+        var expectedPrefix =
+            (buffer[matchPointer] | 256) >> (7 - bitCount);
 
         // Уже известные биты текущего байта разошлись с повтором: совпадение закончилось
-        if ((expectedByte >> (8 - bitCount)) != partialByte)
+        if ((expectedPrefix >> 1) != partialByte)
         {
             matchLength = 0;
             return 0;
         }
 
-        var expectedBit = (expectedByte >> (7 - bitCount)) & 1;
+        var expectedBit = expectedPrefix & 1;
         matchSlot = MatchLengthGroup(matchLength) * 2 + expectedBit;
         return Fast.At(StretchTable, (int)(Fast.At(matchCounters, matchSlot) >> 20));
     }
@@ -122,23 +263,29 @@ sealed class MatchMixModel : IModel
     {
         var error = (bit << 12) - mixedProbability;
 
-        for (var i = 0; i < InputCount; i++)
+        if (enhanced)
         {
-            Fast.At(weights, weightStart + i) += (Fast.At(inputs, i) * error) >> 10;
+            error = directionalJpeg ? error >> 2 :
+                !tuned ? error >> 1 : bitContexts ? error >> 3 : (error * 7) >> 4;
+            Fast.UpdateWeights(extraWeights, extraStart, inputs, InputCount + 1, error);
+            UpdateCounter(ref distant[distantSlot], bit);
         }
+        Fast.UpdateWeights(weights, weightStart, inputs, enhanced ? InputCount + 1 : InputCount, error);
 
         for (var i = 0; i < HashedCount; i++)
         {
             UpdateCounter(ref Fast.At(counters, Fast.At(slots, i)), bit);
         }
 
-        UpdateCounter(ref Fast.At(order0, partialByte), bit);
+        UpdateCounter(ref Fast.At(order0, orderSlot), bit);
 
         if (matchSlot >= 0)
         {
             UpdateCounter(ref Fast.At(matchCounters, matchSlot), bit);
         }
 
+        scan?.Bit(bit);
+        if (bitContexts) recent = (recent << 1) | bit;
         partialByte = partialByte * 2 + bit;
         partialNibble = partialNibble * 2 + bit;
         bitCount++;
@@ -160,17 +307,16 @@ sealed class MatchMixModel : IModel
 
     // В старших 22 битах вероятность единицы, в младших 10 число наблюдений.
     // Чем больше наблюдений, тем меньше шаг: 1, 1/2, 1/3... до предела CounterLimit.
-    private static void UpdateCounter(ref uint counter, int bit)
+    private void UpdateCounter(ref uint counter, int bit)
     {
         var count = (int)(counter & 1023);
         var probability = (int)(counter >> 10);
 
-        if (count < CounterLimit)
-        {
-            counter++;
-        }
+        var increment = count < (adaptiveJpeg ? 15 : enhanced ? 31 : CounterLimit) ? 1u : 0u;
+        var delta = (uint)((((bit << 22) - probability) >> 3)
+            * Fast.At(RateTable, count));
 
-        counter += (uint)((((bit << 22) - probability) >> 3) * Fast.At(RateTable, count)) & 0xFFFFFC00u;
+        counter += (delta & 0xFFFFFC00u) + increment;
     }
 
     private void FinishByte(byte value)
@@ -181,6 +327,7 @@ sealed class MatchMixModel : IModel
         }
 
         buffer[position++] = value;
+        scan?.Byte(buffer, position);
         history = (history << 8) | value;
 
         for (var i = 0; i < HashedCount; i++)
@@ -265,7 +412,9 @@ sealed class MatchMixModel : IModel
 
         for (var i = 0; i < table.Length; i++)
         {
-            table[i] = (int)(4096 / (1 + Math.Exp(-(i - 2048) / 256.0)));
+            table[i] = Math.Clamp(
+                (int)(4096 / (1 + Math.Exp(-(i - 2048) / 256.0))),
+                1, 4095);
         }
 
         return table;

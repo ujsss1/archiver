@@ -25,6 +25,8 @@ internal static class CsvPackedIntegers
             writer.Write(first);
             var firstCr = false;
             var lastCr = false;
+            var width = 0;
+            var padded = false;
 
             for (var row = 0; row < numbers.Length; row++)
             {
@@ -50,14 +52,30 @@ internal static class CsvPackedIntegers
                 }
 
                 if (field.IsEmpty || field[0] < '0' || field[0] > '9' ||
-                    (field.Length > 1 && field[0] == '0') ||
                     !Utf8Parser.TryParse(field, out numbers[row], out var read) || read != field.Length)
+                {
+                    return null;
+                }
+
+                if (row == 0)
+                {
+                    width = field.Length;
+                }
+                else if (width != field.Length)
+                {
+                    width = -1;
+                }
+
+                padded |= field.Length > 1 && field[0] == '0';
+                if (padded && (width < 2 || width > 10))
                 {
                     return null;
                 }
             }
 
-            writer.Write((byte)((firstCr ? 1 : 0) | (lastCr ? 2 : 0)));
+            // Два младших бита хранят CR, остальные — ширину с ведущими нулями.
+            writer.Write((byte)((firstCr ? 1 : 0) | (lastCr ? 2 : 0) |
+                (padded ? width << 2 : 0)));
             usesCycles |= CsvIntegerColumn.Write(writer, numbers);
             if (output.Length >= maxPayloadLength)
             {
@@ -107,10 +125,13 @@ internal static class CsvPackedIntegers
             expanded[position++] = (byte)'\n';
 
             var flags = reader.ReadByte();
-            if (flags > 3)
+            var width = flags >> 2;
+            if (width == 1 || width > 10)
             {
-                throw new InvalidDataException("Неверные окончания полей числового CSV");
+                throw new InvalidDataException("Неверная ширина поля числового CSV");
             }
+
+            var format = width == 0 ? default : new System.Buffers.StandardFormat('D', (byte)width);
 
             CsvIntegerColumn.Read(reader, numbers, allowCycles);
             for (var row = 0; row < numbers.Length; row++)
@@ -120,7 +141,8 @@ internal static class CsvPackedIntegers
                 if (expanded.Length - position <= endingLength ||
                     !Utf8Formatter.TryFormat(
                         numbers[row], expanded.AsSpan(position, expanded.Length - position - endingLength),
-                        out var lengthWritten))
+                        out var lengthWritten, format) ||
+                    (width != 0 && lengthWritten != width))
                 {
                     throw new InvalidDataException("Данные числового CSV превышают заявленный размер");
                 }

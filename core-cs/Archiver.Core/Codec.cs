@@ -209,8 +209,8 @@ sealed class ContextMixingModel : IModel
     private readonly uint[] hashes = new uint[HashedCount];
     private readonly int[] nibbleStarts = new int[HashedCount];
     private readonly int[] slots = new int[HashedCount];
-    private readonly int[] inputs = new int[InputCount];
-    private readonly int[] weights = new int[256 * InputCount];
+    private readonly int[] inputs = new int[Fast.MixerWidth];
+    private readonly int[] weights = new int[256 * Fast.MixerWidth];
 
     private ulong history;
     private int partialByte = 1;
@@ -230,17 +230,37 @@ sealed class ContextMixingModel : IModel
     {
         // Fast.At — доступ без проверки границ: индексы берутся по маске таблиц.
         // Счётчики одного полубайта лежат рядом (блок из 16), поэтому в память ходим раз на 4 бита, а не на каждый
-        for (var i = 0; i < HashedCount; i++)
-        {
-            var slot = Fast.At(nibbleStarts, i) + partialNibble;
-            Fast.At(slots, i) = slot;
-            Fast.At(inputs, i) = Fast.At(StretchTable, Fast.At(tables, slot) >> 4);
-        }
+        // Независимые адреса пяти контекстов.
+        var s0 = Fast.At(nibbleStarts, 0) + partialNibble;
+        var s1 = Fast.At(nibbleStarts, 1) + partialNibble;
+        var s2 = Fast.At(nibbleStarts, 2) + partialNibble;
+        var s3 = Fast.At(nibbleStarts, 3) + partialNibble;
+        var s4 = Fast.At(nibbleStarts, 4) + partialNibble;
+
+        // Читаем счётчики до обращения к StretchTable.
+        var p0 = Fast.At(tables, s0) >> 4;
+        var p1 = Fast.At(tables, s1) >> 4;
+        var p2 = Fast.At(tables, s2) >> 4;
+        var p3 = Fast.At(tables, s3) >> 4;
+        var p4 = Fast.At(tables, s4) >> 4;
+
+        // Сохраняем адреса для последующего обучения.
+        Fast.At(slots, 0) = s0;
+        Fast.At(slots, 1) = s1;
+        Fast.At(slots, 2) = s2;
+        Fast.At(slots, 3) = s3;
+        Fast.At(slots, 4) = s4;
+
+        Fast.At(inputs, 0) = Fast.At(StretchTable, p0);
+        Fast.At(inputs, 1) = Fast.At(StretchTable, p1);
+        Fast.At(inputs, 2) = Fast.At(StretchTable, p2);
+        Fast.At(inputs, 3) = Fast.At(StretchTable, p3);
+        Fast.At(inputs, 4) = Fast.At(StretchTable, p4);
 
         Fast.At(inputs, HashedCount) = Fast.At(StretchTable, Fast.At(order0, partialByte) >> 4);
 
         // Смеситель: взвешенная сумма предсказаний, набор весов зависит от известных битов байта
-        var weightStart = partialByte * InputCount;
+        var weightStart = partialByte * Fast.MixerWidth;
         var sum = 0L;
 
         for (var i = 0; i < InputCount; i++)
@@ -249,7 +269,7 @@ sealed class ContextMixingModel : IModel
         }
 
         var stretched = (int)Math.Clamp(sum >> 16, -2047L, 2047L);
-        mixedProbability = Math.Clamp(Fast.At(SquashTable, stretched + 2048), 1, 4095);
+        mixedProbability = Fast.At(SquashTable, stretched + 2048);
         return mixedProbability << 4;
     }
 
@@ -257,21 +277,19 @@ sealed class ContextMixingModel : IModel
     {
         // Обучение смесителя: сдвигаем веса в сторону тех, кто оказался прав
         var error = (bit << 12) - mixedProbability;
-        var weightStart = partialByte * InputCount;
+        var weightStart = partialByte * Fast.MixerWidth;
 
-        for (var i = 0; i < InputCount; i++)
-        {
-            Fast.At(weights, weightStart + i) += (Fast.At(inputs, i) * error) >> 10;
-        }
+        Fast.UpdateWeights(
+            weights, weightStart, inputs, InputCount, error);
 
         for (var i = 0; i < HashedCount; i++)
         {
             ref var cell = ref Fast.At(tables, Fast.At(slots, i));
-            cell = (ushort)(bit == 1 ? cell + ((65535 - cell) >> 4) : cell - (cell >> 4));
+            cell = (ushort)(cell - (cell >> 4) + bit * 4095);
         }
 
         ref var zeroCell = ref Fast.At(order0, partialByte);
-        zeroCell = (ushort)(bit == 1 ? zeroCell + ((65535 - zeroCell) >> 5) : zeroCell - (zeroCell >> 5));
+        zeroCell = (ushort)(zeroCell - (zeroCell >> 5) + bit * 2047);
 
         partialByte = partialByte * 2 + bit;
         partialNibble = partialNibble * 2 + bit;
@@ -332,7 +350,9 @@ sealed class ContextMixingModel : IModel
 
         for (var i = 0; i < table.Length; i++)
         {
-            table[i] = (int)(4096 / (1 + Math.Exp(-(i - 2048) / 256.0)));
+            table[i] = Math.Clamp(
+                (int)(4096 / (1 + Math.Exp(-(i - 2048) / 256.0))),
+                1, 4095);
         }
 
         return table;

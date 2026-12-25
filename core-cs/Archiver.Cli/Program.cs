@@ -137,7 +137,7 @@ static int SelfTest(string file)
         ("обрезан до половины", good[..(good.Length / 2)]),
         ("один бит в середине", flipped),
         ("чужая подпись", [(byte)((good[0] & 0x0F) | 0xB0), .. good[1..]]),
-        ("неизвестный метод", [(byte)((good[0] & 0xF0) | 0x0F), .. good[1..]]),
+        ("обрезанный заголовок", good[..4]),
     };
 
     var failures = 0;
