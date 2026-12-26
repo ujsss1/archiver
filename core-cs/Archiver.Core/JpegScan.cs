@@ -1,8 +1,15 @@
 // Состояние кодов Хаффмана для прогноза битов базового JPEG.
 // Энкодер и декодер видят только уже обработанные данные.
-internal sealed class JpegScan(bool linked = false)
+internal sealed class JpegScan(bool linked = false, bool bands = false)
 {
     private int[] current = new int[64], previous = new int[64];
+    private readonly int[] first = bands ? new int[64] : [];
+    private readonly byte[] east = bands ? new byte[12 * 64] : [];
+    private byte[] up = [];
+    public int Plane => component[block] / 2;
+    public int Channels => block == 0 ? 0 : Math.Abs(first[k]) * 16 + Math.Abs(previous[k]);
+    public int Bands => (east[West * 8 + k] + up[North * 8 + k]) * 16 +
+        (k < 63 ? east[West * 8 + k + 1] + up[North * 8 + k + 1] : 0);
     public int Other => block == 0 ? 0 : previous[Math.Clamp(k - (left > 0 ? 1 : 0), 0, 63)];
     private readonly ushort[][] trees = new ushort[8][];
     private readonly List<int> blocks = new();
@@ -42,7 +49,40 @@ internal sealed class JpegScan(bool linked = false)
     public int Prediction { get; private set; }
     public int Horizontal { get; private set; }
     public int Vertical { get; private set; }
+    public bool FullColor => blocks.Count == 3;
+    public int Color => first[Math.Clamp(k - 1, 0, 63)] * 32 + previous[Math.Clamp(k - 1, 0, 63)];
     public int Fine { get; private set; }
+
+    public int Detail()
+    {
+        if (Sign) return Color * 128 + Math.Clamp(Fine, -15, 15);
+        int i = Math.Clamp(k - (Value ? 1 : 0), 0, 63);
+        int u = Zig[i] % 8, v = Zig[i] / 8;
+        if (!Value)
+        {
+            int a = 0, b = 0;
+            for (int j = 1; j < i; j++)
+            {
+                if (Zig[j] % 8 == u) a = Math.Abs(current[j]);
+                if (Zig[j] / 8 == v) b = Math.Abs(current[j]);
+            }
+            return a * 32 + b;
+        }
+
+        long q = Math.Max(1, (int)quant[table[block] + i]);
+        long baseline = i == 0 ? dc[component[block]] * q * W[0] : 0;
+        long x = (west[West + v] - (long)l[v] - baseline) * 256 / W[u];
+        long y = (north[North + u] - (long)t0[u] - baseline) * 256 / W[v];
+        int wx = (u + 1) * (u + 1), wy = (v + 1) * (v + 1);
+        long mean = (x * wx + y * wy) / (wx + wy);
+        long scale = 256 * q * (1 << left);
+        int offset = 1 << ((last & 15) - left);
+        int known = prefix - offset;
+        if (known < offset / 2) known -= offset;
+        int r = (int)Math.Clamp(mean * 8 / scale - known * 8, -127, 127);
+        int w = (int)Math.Clamp((u > v ? x : y) * 8 / scale - known * 8, -127, 127);
+        return r * 32 + w + Fine * 8192;
+    }
 
     private static int SignedLog(long value) =>
         Math.Sign(value) * System.Numerics.BitOperations.Log2(1UL + (ulong)Math.Abs(value));
@@ -117,6 +157,12 @@ internal sealed class JpegScan(bool linked = false)
         }
         if (k >= 64 && left == 0)
         {
+            if (bands)
+            {
+                if (block == 0) current.CopyTo(first, 0);
+                for (int i = 0; i < 64; i++)
+                    up[North * 8 + i] = east[West * 8 + i] = (byte)Math.Abs(current[i]);
+            }
             r.CopyTo(west, West);
             b.CopyTo(north, North);
             Array.Clear(l); Array.Clear(r); Array.Clear(t0); Array.Clear(b);
@@ -126,6 +172,7 @@ internal sealed class JpegScan(bool linked = false)
                 column = 0;
                 Array.Clear(side);
                 Array.Clear(west);
+                if (bands) Array.Clear(east);
             }
             if (linked)
             {
@@ -243,6 +290,7 @@ internal sealed class JpegScan(bool linked = false)
                 }
                 columns = Math.Max(1, (width + 8 * maxH - 1) / (8 * maxH));
                 north = new int[columns * 96];
+                if (bands) up = new byte[columns * 12 * 64];
                 return true;
             }
         }

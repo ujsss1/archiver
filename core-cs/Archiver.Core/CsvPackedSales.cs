@@ -447,6 +447,13 @@ internal static class CsvPackedSales
         using var reader = new BinaryReader(input);
 
         var length = reader.ReadInt32();
+        byte[] tail = [];
+        if (length is >= -8192 and < 0)
+        {
+            tail = reader.ReadBytes(-length);
+            length = reader.ReadInt32();
+            budget -= tail.Length * 2L;
+        }
         var count = reader.ReadInt32();
         var firstId = reader.ReadInt32();
         var step = reader.ReadInt32();
@@ -456,7 +463,7 @@ internal static class CsvPackedSales
         var priceRange = reader.ReadInt32();
         var flags = reader.ReadInt32();
 
-        if (length <= 0 || length > MaxBytes ||
+        if (length <= 0 || length > MaxBytes - tail.Length ||
             count < 2 || count > length / 30 ||
             firstId < 0 || minGap < 0 ||
             gapRange < 1 || priceRange < 1 ||
@@ -541,7 +548,7 @@ internal static class CsvPackedSales
         var newline = (flags & 1) != 0 ? "\r\n" : "\n";
         var finalNewline = (flags & 2) != 0;
 
-        var result = new byte[length];
+        var result = new byte[length + tail.Length];
 
         using var output = new MemoryStream(
             result, writable: true);
@@ -651,6 +658,7 @@ internal static class CsvPackedSales
             throw Invalid();
         }
 
+        tail.CopyTo(result, length);
         return result;
     }
 }
