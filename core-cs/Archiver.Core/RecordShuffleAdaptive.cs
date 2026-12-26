@@ -8,7 +8,7 @@ internal static class RecordShuffleAdaptive
     private const int MinProbeBytes = 4 * 1024;
     private const int MaxProbeBytes = 128 * 1024;
 
-    public static byte[]? TryEncode(byte[] data)
+    public static byte[]? TryEncode(byte[] data, bool compact = false)
     {
         if (data.Length < MinProbeBytes || data.Length > int.MaxValue - HeaderBytes)
         {
@@ -24,6 +24,7 @@ internal static class RecordShuffleAdaptive
         for (var width = 2; width <= MaxWidth; width++)
         {
             var (bits, mask) = Score(sample, width);
+            if (compact) bits += width * 16.0 / sample.Length;
             if (bits < bestBits)
             {
                 bestBits = bits;
@@ -124,6 +125,23 @@ internal static class RecordShuffleAdaptive
         }
 
         return sample;
+    }
+
+    public static ulong RawMask(byte[] records)
+    {
+        int width = records[0] & 127;
+        int rows = (records.Length - HeaderBytes) / width;
+        double threshold = 8.0 * rows - 300 - 128 * Math.Log2(1 + rows / 256.0);
+        Span<int> counts = stackalloc int[256];
+        ulong mask = 0;
+        for (int col = 0; col < width; col++)
+        {
+            counts.Clear();
+            foreach (byte value in records.AsSpan(HeaderBytes + col * rows, rows))
+                counts[value]++;
+            if (Entropy(counts, rows) * rows > threshold) mask |= 1UL << col;
+        }
+        return mask;
     }
 
     public static byte[] EncodeWithBorrow(byte[] data, byte[] original)

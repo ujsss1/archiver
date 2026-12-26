@@ -8,6 +8,54 @@ internal static class CsvIntegerColumn
     private const byte Progression = byte.MaxValue;
     private const byte Cycle = byte.MaxValue - 1;
     private const byte Grouped = byte.MaxValue - 2;
+    private const byte Streamed = byte.MaxValue - 3;
+    private const ulong Floor = 1UL << 24;
+
+    // Записываем младшие байты с конца, чтобы читать поток в прямом порядке.
+    private static bool TryStream(BinaryWriter writer, ReadOnlySpan<uint> values,
+        uint min, uint radix, long limit)
+    {
+        int overhead = 2 + BitOperations.Log2(min) / 7 + BitOperations.Log2(radix) / 7;
+        if (limit <= overhead || limit > (32L << 20)) return false;
+        var bytes = new byte[(int)limit - overhead];
+        int pos = bytes.Length;
+        ulong state = Floor;
+        for (int i = values.Length - 1; i >= 0; i--)
+        {
+            state = state * radix + (values[i] - min);
+            while (state > uint.MaxValue)
+            {
+                if (pos == 0) return false;
+                bytes[--pos] = (byte)state;
+                state >>= 8;
+            }
+        }
+        if (pos == 0) return false;
+        writer.Write(Streamed);
+        writer.Write7BitEncodedInt(unchecked((int)min));
+        writer.Write7BitEncodedInt(unchecked((int)radix));
+        writer.Write((uint)state);
+        writer.Write(bytes.AsSpan(pos));
+        return true;
+    }
+
+    private static void ReadStream(BinaryReader reader, Span<uint> values)
+    {
+        uint min = unchecked((uint)reader.Read7BitEncodedInt());
+        uint radix = unchecked((uint)reader.Read7BitEncodedInt());
+        ulong state = reader.ReadUInt32();
+        if (radix < 2 || (ulong)min + radix - 1 > uint.MaxValue || state < Floor)
+            throw new InvalidDataException("Неверный диапазон потока CSV");
+        for (int i = 0; i < values.Length; i++)
+        {
+            while (state < Floor * radix)
+                state = (state << 8) | reader.ReadByte();
+            values[i] = min + (uint)(state % radix);
+            state /= radix;
+        }
+        if (state != Floor)
+            throw new InvalidDataException("Неверное завершение потока CSV");
+    }
 
     private static (int Count, byte Bits) GroupSize(ulong radix)
     {
@@ -84,10 +132,14 @@ internal static class CsvIntegerColumn
             long groups = (values.Length + (long)count - 1) / count;
             if (4 + (groups * bitsPerGroup + 7) / 8 < packedBytes)
             {
+                packedBytes = 4 + (groups * bitsPerGroup + 7) / 8;
                 group = count;
                 width = bitsPerGroup;
             }
         }
+        if (allowCycles && radix <= uint.MaxValue && !BitOperations.IsPow2(radix) &&
+            TryStream(writer, values, min, (uint)radix, packedBytes))
+            return true;
         writer.Write(group == 1 ? width : Grouped);
         writer.Write(min);
         if (group > 1) writer.Write((uint)radix);
@@ -197,6 +249,11 @@ internal static class CsvIntegerColumn
             return;
         }
 
+        if (width == Streamed && allowCycles)
+        {
+            ReadStream(reader, values);
+            return;
+        }
         var first = reader.ReadUInt32();
 
         if (width == Progression)
