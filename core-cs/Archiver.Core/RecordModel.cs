@@ -1,4 +1,4 @@
-internal sealed class RecordModel(int length, ulong raw) : IModel
+internal sealed class RecordModel(int length, ulong raw, byte[]? ranges = null) : IModel
 {
     private const int Header = 9;
     private readonly int[] counts = new int[512];
@@ -8,6 +8,20 @@ internal sealed class RecordModel(int length, ulong raw) : IModel
 
     public int Predict()
     {
+        if (ranges != null && position >= Header)
+        {
+            if (column >= 64) return 32768;
+            if (((raw >> column) & 1) != 0)
+            {
+                if (index < 2) return 32768;
+                int shift = 7 - System.Numerics.BitOperations.Log2((uint)prefix);
+                int start = (prefix << (shift + 1)) - 256;
+                int low = Math.Max(start, (int)ranges[column * 2]);
+                int high = Math.Min(start + (2 << shift), ranges[column * 2 + 1] + 1);
+                int ones = high - Math.Max(low, start + (1 << shift));
+                return high <= low ? 32768 : Math.Clamp(ones * 65536 / (high - low), 1, 65535);
+            }
+        }
         if (position < Header || column >= 64 || ((raw >> column) & 1) != 0) return 32768;
         if (period != 0)
         {
@@ -28,6 +42,8 @@ internal sealed class RecordModel(int length, ulong raw) : IModel
         if (position == 0) rows = (length - Header) / Math.Max(1, prefix & 127);
         if (period != 0 && history[(index - period) & 127] != (byte)prefix) period = 0;
         history[index++ & 127] = (byte)prefix;
+        if (ranges != null && index == 8 && history.AsSpan(2, 5).SequenceEqual(history.AsSpan(3, 5)))
+            period = 1;
         if (index == 128)
         {
             for (int p = 1; p <= 40; p++)

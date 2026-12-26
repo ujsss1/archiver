@@ -5,7 +5,8 @@ using System.Text;
 // Нулевые байты разрешены в префиксе и хвосте, внутри шаблона ноль обозначает пропуск.
 internal static class TemplateRows
 {
-    private const int MaxLength = 1 << 20;
+    private const int MaxLength = 4 << 20;
+    private const byte Date = 254;
     private const int MaxFields = 64;
     private const int MaxTemplates = 512;
     private const int MaxRow = 4096;
@@ -16,8 +17,19 @@ internal static class TemplateRows
         if (data.Length is < 128 or > MaxLength) return null;
         int end = Array.LastIndexOf(data, separator) + 1;
         if (end == 0 || data.Length - end > MaxRow) return null;
-        var best = Encode(data, separator, 0, end, limit);
-        if (best == null && end > 16) best = Encode(data, separator, 16, end, limit);
+        int start = 0;
+        var best = Encode(data, separator, start, end, limit);
+        if (best == null && end > 16)
+        {
+            start = 16;
+            best = Encode(data, separator, start, end, limit);
+        }
+        if (separator == '}' && data.AsSpan().Contains((byte)'-'))
+        {
+            int bound = best?.Length ?? limit;
+            var dated = Encode(data, separator, start, end, bound, true);
+            if (dated != null && dated.Length < bound) best = dated;
+        }
         if (best == null && separator == '\n')
         {
             int header = Array.IndexOf(data, separator, 16) + 1;
@@ -27,7 +39,7 @@ internal static class TemplateRows
         return best;
     }
 
-    private static byte[]? Encode(byte[] data, byte separator, int start, int end, int limit)
+    private static byte[]? Encode(byte[] data, byte separator, int start, int end, int limit, bool dates = false)
     {
         var rest = data.AsSpan(start, end - start);
         int rows = rest.Count(separator);
@@ -62,7 +74,12 @@ internal static class TemplateRows
                 int begin = i;
                 int width;
                 uint number;
-                if (TryClock(line[i..], out number))
+                if (dates && TryDate(line[i..], out number))
+                {
+                    width = Date;
+                    i += 10;
+                }
+                else if (TryClock(line[i..], out number))
                 {
                     width = Clock;
                     i += 8;
@@ -78,7 +95,7 @@ internal static class TemplateRows
                 if (row == 0) widths[col] = width;
                 if (widths[col] != width)
                 {
-                    if (width == Clock || widths[col] == Clock) return null;
+                    if (width >= Date || widths[col] >= Date) return null;
                     widths[col] = 0;
                 }
                 if (padded[col] && widths[col] == 0) return null;
@@ -97,6 +114,7 @@ internal static class TemplateRows
             }
             ids[row] = id;
         }
+        if (dates && !widths.Contains((int)Date)) return null;
         if (templates.Count * 2 > rows) return null;
         using var output = new MemoryStream();
         using var writer = new BinaryWriter(output);
@@ -143,6 +161,19 @@ internal static class TemplateRows
 
     private static bool Digit(byte b) => b is >= 48 and <= 57;
     private static int Pair(ReadOnlySpan<byte> s) => 10 * (s[0] - 48) + s[1] - 48;
+
+    private static bool TryDate(ReadOnlySpan<byte> s, out uint day)
+    {
+        day = 0;
+        if (s.Length < 10 || s[4] != '-' || s[7] != '-' ||
+            (s.Length > 10 && Digit(s[10]))) return false;
+        for (int i = 0; i < 10; i++)
+            if (i != 4 && i != 7 && !Digit(s[i])) return false;
+        int y = Pair(s) * 100 + Pair(s[2..]), m = Pair(s[5..]), d = Pair(s[8..]);
+        if (y == 0 || m is < 1 or > 12 || d < 1 || d > DateTime.DaysInMonth(y, m)) return false;
+        day = (uint)new DateOnly(y, m, d).DayNumber;
+        return true;
+    }
 
     private static bool TryClock(ReadOnlySpan<byte> s, out uint seconds)
     {
@@ -198,7 +229,7 @@ internal static class TemplateRows
         for (int col = 0; col < fields; col++)
         {
             widths[col] = reader.ReadByte();
-            if (widths[col] > 10 && widths[col] != Clock) throw Invalid();
+            if (widths[col] > 10 && widths[col] < Date) throw Invalid();
             columns[col] = new uint[rows];
             CsvIntegerColumn.Read(reader, columns[col], true);
         }
@@ -224,6 +255,14 @@ internal static class TemplateRows
 
     private static int Format(uint value, byte width, Span<byte> target)
     {
+        if (width == Date)
+        {
+            if (target.Length < 10 || value > DateOnly.MaxValue.DayNumber) throw Invalid();
+            var date = DateOnly.FromDayNumber((int)value);
+            if (!date.TryFormat(target, out int n, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)
+                || n != 10) throw Invalid();
+            return n;
+        }
         if (width == Clock)
         {
             if (target.Length < 8 || value >= 86400) throw Invalid();

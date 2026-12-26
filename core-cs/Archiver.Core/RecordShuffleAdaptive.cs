@@ -219,7 +219,7 @@ internal static class RecordShuffleAdaptive
         }
     }
 
-    public static ulong RawMask(byte[] records)
+    public static ulong RawMask(byte[] records, byte[]? ranges = null)
     {
         int width = records[0] & 127;
         int rows = (records.Length - HeaderBytes) / width;
@@ -231,6 +231,21 @@ internal static class RecordShuffleAdaptive
             counts.Clear();
             foreach (byte value in records.AsSpan(HeaderBytes + col * rows, rows))
                 counts[value]++;
+            if (ranges != null)
+            {
+                counts[records[HeaderBytes + col * rows]]--;
+                counts[records[HeaderBytes + col * rows + 1]]--;
+                int lo = 0, hi = 255;
+                while (counts[lo] == 0) lo++;
+                while (counts[hi] == 0) hi--;
+                if (hi > lo && (Math.Log2(hi - lo + 1) - Entropy(counts, rows - 2)) * (rows - 2) < hi - lo + 8)
+                {
+                    ranges[col * 2] = (byte)lo;
+                    ranges[col * 2 + 1] = (byte)hi;
+                    mask |= 1UL << col;
+                }
+                continue;
+            }
             if (Entropy(counts, rows) * rows > threshold) mask |= 1UL << col;
         }
         return mask;

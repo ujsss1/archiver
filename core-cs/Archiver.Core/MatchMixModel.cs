@@ -28,7 +28,7 @@ sealed class MatchMixModel : IModel
     private readonly uint[] order0;
     private readonly uint[] matchCounters;
     private int orderSlot;
-    private readonly bool linkedJpeg;
+    private readonly bool linkedJpeg, bands;
     private readonly uint[] hashes = new uint[HashedCount];
     private readonly int[] nibbleStarts = new int[HashedCount];
     private readonly int[] slots = new int[HashedCount];
@@ -52,10 +52,14 @@ sealed class MatchMixModel : IModel
     private int bitCount;
     private int mixedProbability = 2048;
     private int weightStart;
+    private readonly bool refined;
+    private readonly int[] bitWeights, historyWeights;
+    private int bitStart, historyStart;
 
     private readonly bool bitContexts;
     private int recent;
     private readonly JpegScan? scan;
+    private readonly PngScan? png;
     private readonly bool jointJpeg;
     private readonly bool spatialJpeg;
     private readonly bool coefficientJpeg;
@@ -74,8 +78,15 @@ sealed class MatchMixModel : IModel
         bool scanJpeg = false, bool jointJpeg = false, bool spatialJpeg = false,
         bool tuned = false, bool coefficientJpeg = false, bool edgeJpeg = false,
         bool directionalJpeg = false, bool linkedJpeg = false, bool wordModel = false,
-        bool phraseModel = false)
+        bool phraseModel = false, bool refined = false, bool deflate = false, bool bands = false)
     {
+        this.bands = bands;
+        if (deflate) png = new PngScan();
+        this.refined = refined;
+        enhanced |= refined;
+        phraseModel |= refined;
+        bitWeights = refined || bands ? new int[weights.Length] : [];
+        historyWeights = refined || bands ? new int[weights.Length] : [];
         this.phraseModel = phraseModel;
         wordModel |= phraseModel;
         this.wordModel = wordModel;
@@ -89,7 +100,7 @@ sealed class MatchMixModel : IModel
         this.tuned = tuned;
         this.spatialJpeg = spatialJpeg;
         this.jointJpeg = jointJpeg;
-        if (scanJpeg) scan = new JpegScan(linkedJpeg);
+        if (scanJpeg) scan = new JpegScan(linkedJpeg, bands);
         this.enhanced = enhanced;
         distant = enhanced ? new uint[directionalJpeg ? 1 << TableBits : wordModel ? 1 << 21 : 256 * 256] : [];
         extraWeights = enhanced ? new int[weights.Length] : [];
@@ -150,6 +161,29 @@ sealed class MatchMixModel : IModel
                         s3 = (3 << TableBits) + ((x * 997 + Math.Abs(scan.Fine) * 256 + scan.Local) & mask);
                 }
             }
+        }
+        if (bands && scan is { Active: true })
+        {
+            if (!scan.Value)
+            {
+                const int mask = (1 << TableBits) - 1;
+                int key = unchecked(scan.Key * 8191 + scan.Index * 512);
+                s1 = (1 << TableBits) + (unchecked(key + scan.Bands) & mask);
+                s3 = (3 << TableBits) + (unchecked(key + scan.Channels) & mask);
+            }
+            int kind = scan.Sign ? 0 : scan.Value ? 1 : 2;
+            bitStart = (scan.Plane * 64 + kind * 16 + Math.Min(15, Math.Abs(scan.Fine))) * Fast.MixerWidth;
+            historyStart = ((scan.Key & 63) * 3 + kind) * Fast.MixerWidth;
+        }
+        if (png is { Key: > 0 })
+        {
+            int k = unchecked((png.Key ^ (png.Key >> 13)) * 26544357);
+            const int mask = (1 << TableBits) - 1;
+            s0 = k & mask;
+            s1 = (1 << TableBits) + ((k + png.Last * 257) & mask);
+            s2 = (2 << TableBits) + ((k + png.Len * 101 + png.Dist * 3) & mask);
+            s3 = (3 << TableBits) + ((k + png.Last * 313 + png.Prior * 31) & mask);
+            s4 = (4 << TableBits) + ((k + (recent & 31)) & mask);
         }
         // Читаем счётчики до обращения к StretchTable.
         var p0 = (int)(Fast.At(counters, s0) >> 20);
@@ -216,10 +250,25 @@ sealed class MatchMixModel : IModel
                     context = (scan.Index / 4 + 16 * category) & 255;
                 }
             }
+            if (png is { Key: > 0 })
+            {
+                context = (png.Key >> 16) * 16 + (png.Last & 15);
+                distantSlot = recent & 255;
+            }
             inputs[InputCount] = StretchTable[distant[distantSlot] >> 20];
             extraStart = (lengthGroup * 256 + context) * Fast.MixerWidth;
         }
 
+        if (refined)
+        {
+            int seen = ((counters[s4] & 1023) != 0 ? 1 : 0) |
+                       ((counters[s3] & 1023) != 0 ? 2 : 0) |
+                       ((counters[s2] & 1023) != 0 ? 4 : 0) |
+                       ((distant[distantSlot] & 1023) != 0 ? 8 : 0);
+            int context = seen * 16 + (int)(classes & 15);
+            bitStart = (lengthGroup * 256 + partialByte) * Fast.MixerWidth;
+            historyStart = (lengthGroup * 256 + context) * Fast.MixerWidth;
+        }
         var sum = 0L;
 
         var count = enhanced ? InputCount + 1 : InputCount;
@@ -227,6 +276,7 @@ sealed class MatchMixModel : IModel
         {
             int weight = Fast.At(weights, weightStart + i);
             if (enhanced) weight += extraWeights[extraStart + i];
+            if (refined || bands) weight += bitWeights[bitStart + i] + historyWeights[historyStart + i];
             sum += (long)weight * Fast.At(inputs, i);
         }
 
@@ -278,6 +328,12 @@ sealed class MatchMixModel : IModel
         {
             error = directionalJpeg ? error >> 2 :
                 !tuned ? error >> 1 : bitContexts ? error >> 3 : (error * 7) >> 4;
+            if (refined || bands)
+            {
+                error = (error * 3) >> (!bands && position < 16384 ? 2 : 3);
+                Fast.UpdateWeights(bitWeights, bitStart, inputs, InputCount + 1, error);
+                Fast.UpdateWeights(historyWeights, historyStart, inputs, InputCount + 1, error);
+            }
             Fast.UpdateWeights(extraWeights, extraStart, inputs, InputCount + 1, error);
             UpdateCounter(ref distant[distantSlot], bit);
         }
@@ -296,6 +352,7 @@ sealed class MatchMixModel : IModel
         }
 
         scan?.Bit(bit);
+        png?.Bit(bit);
         if (bitContexts) recent = (recent << 1) | bit;
         partialByte = partialByte * 2 + bit;
         partialNibble = partialNibble * 2 + bit;
@@ -323,9 +380,9 @@ sealed class MatchMixModel : IModel
         var count = (int)(counter & 1023);
         var probability = (int)(counter >> 10);
 
-        var increment = count < (adaptiveJpeg ? 15 : enhanced ? 31 : CounterLimit) ? 1u : 0u;
+        var increment = count < (adaptiveJpeg && !bands ? 15 : enhanced ? 31 : CounterLimit) ? 1u : 0u;
         var delta = (uint)((((bit << 22) - probability) >> 3)
-            * Fast.At(RateTable, count));
+            * (bands ? 65536 / (8 * count + 10) : refined ? 65536 / (8 * count + 9) : Fast.At(RateTable, count)));
 
         counter += (delta & 0xFFFFFC00u) + increment;
     }

@@ -138,6 +138,15 @@ internal static class CsvPackedIntegers
         using var input = new MemoryStream(archive, payloadOffset, archive.Length - payloadOffset);
         using var reader = new BinaryReader(input);
         var expandedLength = reader.ReadInt32();
+        byte[] tail = [];
+        if (allowCycles && expandedLength is >= -8192 and < 0)
+        {
+            tail = reader.ReadBytes(-expandedLength);
+            expandedLength = reader.ReadInt32();
+            if (expandedLength > 1048576 + CsvColumns.HeaderBytes - tail.Length)
+                throw new InvalidDataException("Слишком длинная таблица с остатком");
+            budget -= expandedLength + 2L * tail.Length;
+        }
         var header = reader.ReadBytes(CsvColumns.HeaderBytes);
         if (header.Length != CsvColumns.HeaderBytes)
         {
@@ -237,7 +246,8 @@ internal static class CsvPackedIntegers
             throw new InvalidDataException("Размер числового CSV не совпал с заголовком");
         }
 
-        return CsvColumns.Decode(expanded, budget);
+        var data = CsvColumns.Decode(expanded, budget);
+        return tail.Length == 0 ? data : [.. data, .. tail];
     }
 
     private const byte SeriesFlag = 64;
