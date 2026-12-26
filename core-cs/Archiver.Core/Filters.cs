@@ -9,6 +9,33 @@ using System.Buffers.Binary;
 // Фильтр заменяет относительный адрес на абсолютный: одинаковые вызовы становятся одинаковыми байтами.
 static class X86Filter
 {
+    public static byte[] Map(byte[] source, bool encode)
+    {
+        var data = (byte[])source.Clone();
+        for (int i = 0; i + 5 < data.Length; i++)
+        {
+            int op = data[i], m = data[i + 1];
+            if (op is not (0xE8 or 0xE9))
+            {
+                if ((op == 0x0F && (m & 0xF0) == 0x80) ||
+                    ((m & 0xC7) == 5 && op is 0xFF or 0x8B or 0x8D or 0x89 or 0x39 or 0x3B or 0x83 or 0x80 or 0xC7))
+                    i++;
+                else continue;
+            }
+            var field = data.AsSpan(i + 1, 4);
+            if (field[3] is 0 or 255)
+            {
+                if (!encode) field[..3].Reverse();
+                int x = BinaryPrimitives.ReadInt32LittleEndian(field);
+                x = encode ? x + i + 5 : x - i - 5;
+                BinaryPrimitives.WriteInt32LittleEndian(field, (x << 7) >> 7);
+                if (encode) field[..3].Reverse();
+            }
+            i += 4;
+        }
+        return data;
+    }
+
     public static byte[] Encode(byte[] data)
     {
         return Transform(data, encode: true);

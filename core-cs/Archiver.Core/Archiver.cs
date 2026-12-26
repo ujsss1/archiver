@@ -4,6 +4,7 @@
 // Старшие 4 бита первого байта — подпись нашего формата (A = версия 1), младшие 4 бита — номер метода (0–15).
 // По подписи отличаем свой архив от чужих данных, по CRC32 — целый архив от повреждённого.
 
+using System.Buffers.Binary;
 using System.IO.Compression;
 
 namespace Archiver;
@@ -82,20 +83,31 @@ public static partial class ArchiveCodec
     {
         long begin = System.Diagnostics.Stopwatch.GetTimestamp();
         var original = CompressBase(data, options, out report, allowPrefix);
+        if (options.UseFilters && options.ForceBlocks is null && data.Length is >= 1024 and <= 1048576 &&
+            data.AsSpan(0, 18).IndexOf("MZ"u8) >= 0 &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(begin).TotalSeconds < LimitBaseSeconds * 0.4 &&
+            Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes) - GC.GetTotalMemory(false) >
+                (720L << 20) + 10L * data.Length &&
+            SplitExe(data) is { } split && split.Length + HeaderBytes < original.Length)
+        {
+            report = new CompressReport(report.Kind, MethodName(MatchX86Method, split), 0, 1, 0);
+            return WithHeader(MatchX86Method, data, split);
+        }
         if (options.UseFilters && options.ForceBlocks is null && data.Length is >= 128 and <= 4194304 &&
             data.AsSpan(0, 64).IndexOf((ReadOnlySpan<byte>)[255, 216, 255]) >= 0 &&
             System.Diagnostics.Stopwatch.GetElapsedTime(begin).TotalSeconds <
                 0.55 * (LimitBaseSeconds + LimitSecondsPerMegabyte * data.Length / 1_000_000.0) &&
-            Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes) - GC.GetTotalMemory(false) >
-                (550L << 20) + MatchModelBytes + 9L * data.Length)
+            HasJpegMemory(data.Length))
         {
-            var trial = BlockCodec.Compress(data, 1,
-                () => new MatchMixModel(true, true, scanJpeg: true, jointJpeg: true,
-                    spatialJpeg: true, coefficientJpeg: true, edgeJpeg: true,
-                    directionalJpeg: true, linkedJpeg: true, bands: true));
-            if (trial.Length + 9 + HeaderBytes < original.Length)
+            var model = new MatchMixModel(true, true, scanJpeg: true, jointJpeg: true,
+                spatialJpeg: true, coefficientJpeg: true, edgeJpeg: true,
+                directionalJpeg: true, linkedJpeg: true, bands: true, color: true, detail: true, crossJpeg: true);
+            var trial = BlockCodec.Compress(data, 1, () => model);
+            const int marker = 12;
+            if (trial.Length + marker + HeaderBytes < original.Length)
             {
-                byte[] payload = [0, 0, 0, 0, 0, 0, 0, 0, 0, .. trial];
+                var payload = new byte[marker + trial.Length];
+                trial.CopyTo(payload, marker);
                 report = new CompressReport(report.Kind, MethodName(JpegMethod, payload), 0, 1, 0);
                 return WithHeader(JpegMethod, data, payload);
             }
@@ -293,15 +305,22 @@ public static partial class ArchiveCodec
             if (candidates[i].Method is MatchMethod or MatchX86Method)
                 candidates.Add(candidates[i]);
 
-        int wordsIndex = -1;
+        int wordsIndex = -1, phraseIndex = -1;
         if (options.ForceBlocks is null && kind == FileKind.Text && data.Length is >= 2048 and <= 8 * 1024 * 1024 &&
             HasLatinWords(data) && Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes)
                 - GC.GetTotalMemory(false) > (520L << 20) + MatchModelBytes + 9L * data.Length)
         {
             wordsIndex = candidates.Count;
             candidates.Add((MatchMethod, data));
+            if (data.Length > 1024 * 1024)
+            {
+                phraseIndex = candidates.Count;
+                candidates.Add((MatchMethod, data));
+            }
         }
-        static MatchMixModel Words() => new(enhanced: true, tuned: true, wordModel: true);
+        bool IsWordModel(int i) => i == wordsIndex || i == phraseIndex;
+        MatchMixModel Words(int i) => new(enhanced: true, tuned: true, wordModel: true,
+            phraseModel: i == phraseIndex);
 
         // Пробуем все варианты на кусочке одновременно, каждый на своём ядре: они друг от друга не зависят
         // Заодно засекаем время каждой пробы: по нему прогнозируем время для всего файла
@@ -318,7 +337,7 @@ public static partial class ArchiveCodec
                 ? RecordShuffleAdaptive.TakeSample(candidates[i].Data, SamplePartBytes * 3)
                 : TakeSample(candidates[i].Data);
             (probes[i], setupSeconds[i], probeSeconds[i]) =
-                i == wordsIndex ? CompressSample(samples[i], Words) :
+                IsWordModel(i) ? CompressSample(samples[i], () => Words(i)) :
                 UsesMatchModel(candidates[i].Method)
                     ? CompressSample(samples[i], () => CreateMatchModel(candidates[i].Method, i >= originalCount))
                     : CompressSample(samples[i], static () => new ContextMixingModel());
@@ -326,6 +345,7 @@ public static partial class ArchiveCodec
 
         Parallel.For(0, wordsIndex < 0 ? candidates.Count : wordsIndex, Probe);
         if (wordsIndex >= 0) Probe(wordsIndex);
+        if (phraseIndex >= 0) Probe(phraseIndex);
 
         var minimumRatio = kind == FileKind.Compressed ? CompressedMinUsefulRatio : MinUsefulRatio;
         var best = -1;
@@ -362,13 +382,13 @@ public static partial class ArchiveCodec
                 return;
             }
 
-            var singleBytes = HeaderBytes + 1.0 + (i == wordsIndex ? 4 : i >= originalCount || candidates[i].Method == JpegMethod ? 1 : 0)
+            var singleBytes = HeaderBytes + 1.0 + (i == phraseIndex ? 5 : i == wordsIndex ? 4 : i >= originalCount || candidates[i].Method == JpegMethod ? 1 : 0)
                 + (double)probes[i].Length * candidateLength / sampleLength;
 
             var candidateBlocks = options.ForceBlocks
                 ?? ChooseBlocks(setup, work, data.Length, candidateLength);
 
-            if (i == wordsIndex && candidateBlocks > 1 &&
+            if (IsWordModel(i) && candidateBlocks > 1 &&
                 Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes) - GC.GetTotalMemory(false)
                     < (512L << 20) + candidateBlocks * (MatchModelBytes + (8L << 20)) + 9L * data.Length)
                 candidateBlocks = 0;
@@ -465,7 +485,7 @@ public static partial class ArchiveCodec
         var isWholeFile = samples[best].Length == bestData.Length && blocks == 1;
         var payload = isWholeFile
             ? BlockCodec.WrapSingle(probes[best])
-            : best == wordsIndex ? BlockCodec.Compress(bestData, blocks, Words)
+            : IsWordModel(best) ? BlockCodec.Compress(bestData, blocks, () => Words(best))
             : CompressBlocks(bestData, blocks, bestMethod, best >= originalCount);
 
         if (options.ForceBlocks is null && (packedCsv is null || payload.Length < packedCsv.Length))
@@ -473,7 +493,7 @@ public static partial class ArchiveCodec
             var alternative = ExtraBlocks(bestData.Length, blocks, data.Length, started, encodeStart);
             if (alternative > blocks)
             {
-                var second = best == wordsIndex ? BlockCodec.Compress(bestData, alternative, Words)
+                var second = IsWordModel(best) ? BlockCodec.Compress(bestData, alternative, () => Words(best))
                     : CompressBlocks(bestData, alternative, bestMethod, best >= originalCount);
                 if (second.Length < payload.Length)
                 {
@@ -539,7 +559,8 @@ public static partial class ArchiveCodec
         }
 
         // Ноль перед числом блоков обозначает обновлённую модель.
-        if (best == wordsIndex) payload = [0, 0, 0, 0, .. payload];
+        if (best == phraseIndex) payload = [0, 0, 0, 0, 0, .. payload];
+        else if (best == wordsIndex) payload = [0, 0, 0, 0, .. payload];
         else if (bestMethod == JpegMethod || best >= originalCount) payload = [0, .. payload];
 
         if (blocks == 1 && (bestMethod == MatchMethod ||
@@ -562,7 +583,7 @@ public static partial class ArchiveCodec
                     bestMethod = MatchMethod;
                     payload = png ? [0, 0, 0, .. second] : [0, 0, .. second];
                 }
-                if (best != wordsIndex && !png && kind == FileKind.Text && data.Length <= 8 * 1024 * 1024 &&
+                if (!IsWordModel(best) && !png && kind == FileKind.Text && data.Length <= 8 * 1024 * 1024 &&
                     HasLatinWords(data) &&
                     System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < 0.5 * limit &&
                     budget - (512L << 20) - GC.GetTotalMemory(false) > MatchModelBytes + (8L << 20) + 9L * data.Length)
@@ -580,11 +601,11 @@ public static partial class ArchiveCodec
 
         // Модель столбцов может выиграть, даже если исходная проба предпочла обычный текстовый контекст.
         if (kind == FileKind.Binary && blocks == 1 && options.UseFilters &&
-            data.Length is >= 4096 and <= 1024 * 1024 &&
+            data.Length is >= 4096 and <= 8 * 1024 * 1024 &&
             System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < LimitBaseSeconds * 0.4)
         {
             var adaptive = candidates.Find(c => c.Method == MatchAdaptiveRecordsMethod).Data;
-            if (adaptive is not null)
+            if (adaptive is not null && data.Length <= 1024 * 1024)
             {
                 int width = adaptive[0];
                 var (records, secondMask) = RecordShuffleAdaptive.PredictColumns(data, width);
@@ -615,15 +636,29 @@ public static partial class ArchiveCodec
                         payload = packed;
                     }
                 }
-                if (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < LimitBaseSeconds * 0.5)
+            }
+            if (adaptive is not null)
+            {
+                foreach (int skip in new[] { 0, PrefixBytes })
                 {
-                    var basis = data.Length <= 65536 ? RecordShuffleAdaptive.TryEncode(data, compact: true) : null;
-                    var lanes = RecordShuffleAdaptive.EncodeWithBorrow(data, basis ?? adaptive);
+                    if (skip != 0 && (!allowPrefix || data.Length <= 1024 * 1024)) break;
+                    if (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds >= LimitBaseSeconds * 0.5)
+                        break;
+                    if (data.Length > 1024 * 1024 &&
+                        Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes) - GC.GetTotalMemory(false) <
+                            (512L << 20) + 10L * data.Length) break;
+                    var source = skip == 0 ? data : data[skip..];
+                    var basis = skip == 0 ? adaptive : RecordShuffleAdaptive.TryEncode(source);
+                    if (basis == null) continue;
+                    if (source.Length <= 65536)
+                        basis = RecordShuffleAdaptive.TryEncode(source, compact: true) ?? basis;
+                    var lanes = RecordShuffleAdaptive.EncodeWithBorrow(source, basis);
                     var ranges = new byte[128];
                     ulong mask = RecordShuffleAdaptive.RawMask(lanes, ranges);
                     int start = 10 + 2 * System.Numerics.BitOperations.PopCount(mask);
                     var trial = BlockCodec.Compress(lanes, 1, () => new RecordModel(lanes.Length, mask, ranges));
-                    if (start + trial.Length < payload.Length)
+                    int overhead = skip == 0 ? 0 : skip + HeaderBytes;
+                    if (start + trial.Length + overhead < payload.Length)
                     {
                         bestMethod = MatchAdaptiveRecordsMethod;
                         payload = new byte[start + trial.Length];
@@ -637,6 +672,11 @@ public static partial class ArchiveCodec
                                 payload[pos++] = ranges[2 * c + 1];
                             }
                         trial.CopyTo(payload, start);
+                        if (skip != 0)
+                        {
+                            payload = [.. data.AsSpan(0, skip), .. WithHeader(bestMethod, source, payload)];
+                            bestMethod = PrefixedMethod;
+                        }
                     }
                 }
             }
@@ -801,6 +841,7 @@ public static partial class ArchiveCodec
         var payload = archive.AsMemory(HeaderBytes);
         byte[] data;
 
+        bool split = method == MatchX86Method && payload.Span is [0, 0, ..];
         bool packedJson = method == JsonColumnsMethod && !payload.IsEmpty && payload.Span[0] == 0;
         bool packedRecords = method == MatchAdaptiveRecordsMethod && PackedRecords.IsPacked(payload.Span);
         bool sparse = method == MatchRecords8Method && payload.Span is [0, ..];
@@ -823,13 +864,14 @@ public static partial class ArchiveCodec
                 MatchAdaptiveRecordsMethod when packedRecords => PackedRecords.Decode(archive, HeaderBytes),
                 MatchRecords8Method when sparse => SparseBytes.Decode(archive, HeaderBytes),
                 ContextCsvMethod when templates => TemplateRows.Decode(archive, HeaderBytes),
+                MatchX86Method when split => JoinExe(payload),
                 _ => DecompressBlocks(payload, method),
             };
 
             // Отменяем фильтр, если он был
             data = method switch
             {
-                MatchX86Method => X86Filter.Decode(data),
+                MatchX86Method when !split => X86Filter.Decode(data),
                 JsonColumnsMethod when !packedJson => RestoreJson(data, DecompressionBudgetBytes - archive.Length),
                 ContextCsvMethod or MatchCsvMethod or MatchCsvDeltaMethod when !templates =>
                     CsvColumns.Decode(
@@ -890,6 +932,7 @@ public static partial class ArchiveCodec
             MatchMethod => "CM match",
             ContextMethod when payload is [0, ..] => "словарь слов",
             ContextMethod => "CM 1-6",
+            MatchX86Method when payload is [0, 0, ..] => "x86 + PNG",
             MatchX86Method => "x86 + CM match",
             ContextCsvMethod when payload is [0, 0, ..] => "шаблоны строк и числовые поля",
             ContextCsvMethod or MatchCsvMethod or MatchCsvDeltaMethod when payload is [0, ..] =>
@@ -915,6 +958,9 @@ public static partial class ArchiveCodec
             PrefixedMethod => "префикс 16 байт",
             JsonColumnsMethod when payload is [0, ..] => "числовые столбцы и словари JSON",
             JsonColumnsMethod => "столбцы JSON + CM match",
+            JpegMethod when payload is [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ..] => "JPEG + связи каналов",
+            JpegMethod when payload is [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ..] => "JPEG + прогноз амплитуд",
+            JpegMethod when payload is [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ..] => "JPEG 4:4:4",
             JpegMethod when payload is [0, 0, 0, 0, 0, 0, 0, 0, 0, ..] => "JPEG + частоты и каналы",
             JpegMethod => "JPEG + битовые контексты",
             _ => "неизвестно",
@@ -970,8 +1016,71 @@ public static partial class ArchiveCodec
         return letters * 2 >= size;
     }
 
+    private static MatchMixModel ExeModel(bool fast) =>
+        new(enhanced: true, tuned: true, executable: true, fastExe: fast);
+
+    private static byte[]? SplitExe(byte[] data)
+    {
+        int start = data.AsSpan().IndexOf((ReadOnlySpan<byte>)[137, 80, 78, 71, 13, 10, 26, 10]);
+        if (start < 2) return null;
+        int end = start + 8;
+        while (true)
+        {
+            if (end > data.Length - 12) return null;
+            int n = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(end));
+            if (n < 0 || n > data.Length - end - 12) return null;
+            bool last = data.AsSpan(end + 4, 4).SequenceEqual("IEND"u8);
+            end += 12 + n;
+            if (last) break;
+        }
+        if (end - start < 512) return null;
+        byte[] exe = [.. data.AsSpan(0, start), .. data.AsSpan(end)];
+        var png = data[start..end];
+        ReverseBits(png);
+        var code = BlockCodec.Compress(X86Filter.Map(exe, true), 1, () => ExeModel(true));
+        var image = BlockCodec.Compress(png, 1, PngModel);
+        var result = new byte[10 + code.Length + image.Length];
+        BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(2), start);
+        // Старший бит длины отмечает новую скорость обучения модели x86.
+        BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(6), code.Length | int.MinValue);
+        code.CopyTo(result, 10);
+        image.CopyTo(result, 10 + code.Length);
+        return result;
+    }
+
+    private static byte[] JoinExe(ReadOnlyMemory<byte> payload)
+    {
+        if (payload.Length is < 14 or > 1048576) throw new InvalidDataException();
+        int start = BinaryPrimitives.ReadInt32LittleEndian(payload.Span[2..]);
+        int n = BinaryPrimitives.ReadInt32LittleEndian(payload.Span[6..]);
+        bool fast = n < 0;
+        n &= int.MaxValue;
+        if (n < 2 || n > payload.Length - 12) throw new InvalidDataException();
+        var code = payload.Slice(10, n);
+        var image = payload[(10 + n)..];
+        if (code.Span[0] != 1 || image.Span[0] != 1) throw new InvalidDataException();
+        int a = Codec.ReadDecompressedLength(code.Span[1..], out _);
+        int b = Codec.ReadDecompressedLength(image.Span[1..], out _);
+        if (start < 2 || start > a || b < 512 || (long)a + b > 1048576)
+            throw new InvalidDataException();
+        var exe = X86Filter.Map(BlockCodec.Decompress(code, () => ExeModel(fast),
+            length => MatchModelBytes + 65536 + 4L * length, 1), false);
+        var png = BlockCodec.Decompress(image, PngModel,
+            length => MatchModelBytes + (2L << 20) + 4L * length, 1);
+        ReverseBits(png);
+        return [.. exe.AsSpan(0, start), .. png, .. exe.AsSpan(start)];
+    }
+
     private static MatchMixModel PngModel() =>
         new(true, true, enhanced: true, tuned: true, deflate: true);
+
+    private static bool HasJpegMemory(int length)
+    {
+        long available = Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes)
+            - (566L << 20) - (256L << 10) - MatchModelBytes - 9L * length;
+        return GC.GetTotalMemory(false) < available ||
+            (available > 0 && GC.GetTotalMemory(true) < available);
+    }
 
     private static void ReverseBits(byte[] data)
     {
@@ -1071,21 +1180,27 @@ public static partial class ArchiveCodec
         var linkedJpeg = directionalJpeg && !payload.IsEmpty && payload.Span[0] == 0;
         if (linkedJpeg) payload = payload[1..];
         bool bands = linkedJpeg && !payload.IsEmpty && payload.Span[0] == 0;
+        bool color = bands && payload.Length > 1 && payload.Span[1] == 0;
+        bool detail = color && payload.Length > 2 && payload.Span[2] == 0;
+        bool cross = detail && payload.Length > 3 && payload.Span[3] == 0;
         if (bands)
         {
-            payload = payload[1..];
+            payload = payload[(cross ? 4 : detail ? 3 : color ? 2 : 1)..];
             if (payload.Length < 2 || payload.Span[0] != 1 ||
                 Codec.ReadDecompressedLength(payload.Span[1..], out _) > 4194304)
                 throw new InvalidDataException("Неверный блок JPEG");
         }
         long extra = bands ? 38L << 20 : linkedJpeg ? 31L << 20 : directionalJpeg ? 23L << 20 : scanJpeg ? 6L << 20 : 0L;
+        if (detail) extra += 256L << 10;
+        if (cross) extra += 16L << 20;
 
         // История Match растёт удвоением. Учитываем и старые массивы до сборки мусора.
         return UsesMatchModel(method)
             ? BlockCodec.Decompress(
                 payload, () => new MatchMixModel(method == JpegMethod, adaptive, enhanced, scanJpeg,
                     jointJpeg, spatialJpeg, coefficientJpeg: coefficientJpeg, edgeJpeg: edgeJpeg,
-                    directionalJpeg: directionalJpeg, linkedJpeg: linkedJpeg, bands: bands),
+                    directionalJpeg: directionalJpeg, linkedJpeg: linkedJpeg, bands: bands, color: color, detail: detail,
+                    crossJpeg: cross),
                 length => MatchModelBytes + extra + 4L * length, parallelLimit)
             : BlockCodec.Decompress(
                 payload, () => new ContextMixingModel(), _ => ContextModelBytes, parallelLimit);
