@@ -93,6 +93,7 @@ public static class ArchiveCodec
         // Уже сжатым форматам старая модель не нужна: проверяем только, есть ли смысл сжимать вообще.
         var candidates = new List<(byte Method, byte[] Data)>();
         byte[]? packedCsv = null;
+        byte[]? dictionaryColumns = null;
         var packedCsvMethod = PackedCsvMethod;
 
         switch (kind)
@@ -128,6 +129,8 @@ public static class ArchiveCodec
                 {
                     packedCsv = CsvPackedIntegers.TryEncode(columns, data.Length - HeaderBytes, out var usesCycles);
                     packedCsvMethod = usesCycles ? PackedCsvCyclesMethod : PackedCsvMethod;
+                    if (packedCsv is null && data.Length <= 8 * 1024 * 1024)
+                        dictionaryColumns = columns;
                     candidates.Add((ContextCsvMethod, columns));
                     var deltaColumns = CsvColumns.TryEncodeNumericDeltas(columns);
                     if (CsvDeltasHelp(columns, deltaColumns))
@@ -385,7 +388,35 @@ public static class ArchiveCodec
                     var records = RecordShuffleAdaptive.EncodeWithBorrow(data, bestData);
                     var second = CompressBlocks(records, 1, bestMethod, false);
                     if (second.Length < payload.Length) payload = second;
+                    if (kind == FileKind.Binary && data.Length <= 8 * 1024 * 1024 &&
+                        System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < 0.5 * limit)
+                    {
+                        if (data.Length <= 65536 &&
+                            RecordShuffleAdaptive.TryEncode(data, compact: true) is { } compact)
+                            records = RecordShuffleAdaptive.EncodeWithBorrow(data, compact);
+                        ulong raw = RecordShuffleAdaptive.RawMask(records);
+                        var third = BlockCodec.Compress(records, 1, () => new RecordModel(records.Length, raw));
+                        if (third.Length + 9 < payload.Length)
+                        {
+                            payload = [0, 0, 0, 0, 0, 0, 0, 0, 0, .. third];
+                            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(1), raw);
+                        }
+                    }
                 }
+            }
+        }
+
+        if (blocks == 1 && (bestMethod is ContextCsvMethod or MatchCsvMethod or MatchCsvDeltaMethod)
+            && (packedCsv is null || payload.Length < packedCsv.Length))
+        {
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+            var limit = LimitBaseSeconds + LimitSecondsPerMegabyte * data.Length / 1_000_000.0;
+            var budget = Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+            var free = budget - (512L << 20) - GC.GetTotalMemory(false);
+            if (3 * elapsed < 0.75 * limit && free > (9L << 20) + 8L * bestData.Length)
+            {
+                var second = BlockCodec.Compress(bestData, 1, () => new CsvFieldModel());
+                if (second.Length + 1 < payload.Length) payload = [0, .. second];
             }
         }
 
@@ -408,6 +439,29 @@ public static class ArchiveCodec
                     () => new MatchMixModel(png, png, enhanced: true, tuned: true));
                 if (second.Length + (png ? 3 : 2) < payload.Length)
                     payload = png ? [0, 0, 0, .. second] : [0, 0, .. second];
+                if (!png && kind == FileKind.Text && data.Length <= 8 * 1024 * 1024 &&
+                    HasLatinWords(data) &&
+                    System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < 0.5 * limit &&
+                    budget - (512L << 20) - GC.GetTotalMemory(false) > MatchModelBytes + (8L << 20) + 9L * data.Length)
+                {
+                    var words = BlockCodec.Compress(data, 1,
+                        () => new MatchMixModel(enhanced: true, tuned: true, wordModel: true));
+                    if (words.Length + 4 < payload.Length) payload = [0, 0, 0, 0, .. words];
+                }
+            }
+        }
+
+        if (dictionaryColumns is not null && packedCsv is null)
+        {
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+            var limit = LimitBaseSeconds + LimitSecondsPerMegabyte * data.Length / 1_000_000.0;
+            var budget = Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+            var free = budget - (512L << 20) - GC.GetTotalMemory(false);
+            if (elapsed < 0.5 * limit && free > (32L << 20) + 10L * data.Length)
+            {
+                packedCsv = CsvPackedIntegers.TryEncode(dictionaryColumns,
+                    Math.Min(payload.Length, data.Length), out _, allowDictionary: true);
+                packedCsvMethod = PackedCsvCyclesMethod;
             }
         }
 
@@ -558,7 +612,7 @@ public static class ArchiveCodec
             MatchRecords8Method => "записи по 8 байт + CM match",
             MatchCsvDeltaMethod => "числовые дельты CSV + CM match",
             PackedCsvMethod => "битовая упаковка целых чисел CSV",
-            PackedCsvCyclesMethod => "битовая упаковка целых чисел CSV с циклами",
+            PackedCsvCyclesMethod => "упаковка CSV с циклами и словарями",
             MatchAdaptiveRecordsMethod => "записи с подбором длины и дельтами + CM match",
             MatchCsvDerivedTotalMethod => "вычисляемый столбец total в CSV + CM match",
             PackedSalesMethod => "смешанная битовая упаковка таблиц продаж",
@@ -601,6 +655,15 @@ public static class ArchiveCodec
             : BlockCodec.Compress(data, blocks, () => new ContextMixingModel());
     }
 
+    private static bool HasLatinWords(ReadOnlySpan<byte> data)
+    {
+        int size = Math.Min(4096, data.Length);
+        int letters = 0;
+        foreach (byte value in data[..size])
+            if ((value | 32) is >= 97 and <= 122) letters++;
+        return letters * 2 >= size;
+    }
+
     private static void ReverseBits(byte[] data)
     {
         for (int i = 0; i < data.Length; i++)
@@ -616,6 +679,18 @@ public static class ArchiveCodec
     {
         var parallelLimit = Math.Min(MaxBlocks, Environment.ProcessorCount);
         var marked = !payload.IsEmpty && payload.Span[0] == 0;
+        if (marked && method == MatchAdaptiveRecordsMethod)
+        {
+            if (payload.Length < 11 || payload.Span[9] != 1)
+                throw new InvalidDataException("Неверный заголовок модели записей");
+            ulong raw = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(payload.Span[1..]);
+            int length = Codec.ReadDecompressedLength(payload.Span[10..], out _);
+            if (length < 13 || length > 8 * 1024 * 1024 + 9)
+                throw new InvalidDataException("Неверная длина двоичных записей");
+            return BlockCodec.Decompress(payload[9..], () => new RecordModel(length, raw), _ => 4096L, 1);
+        }
+        if (marked && (method is ContextCsvMethod or MatchCsvMethod or MatchCsvDeltaMethod))
+            return BlockCodec.Decompress(payload[1..], () => new CsvFieldModel(), _ => 9L << 20, 1);
         var adaptive = marked && method == JpegMethod;
         var enhanced = marked && (method is MatchMethod or MatchX86Method);
         var scanJpeg = adaptive && payload.Length > 1 && payload.Span[1] == 0;
@@ -625,6 +700,12 @@ public static class ArchiveCodec
             payload = payload[1..];
             bool png = !payload.IsEmpty && payload.Span[0] == 0;
             if (png) payload = payload[1..];
+            if (png && !payload.IsEmpty && payload.Span[0] == 0)
+            {
+                return BlockCodec.Decompress(payload[1..],
+                    () => new MatchMixModel(enhanced: true, tuned: true, wordModel: true),
+                    length => MatchModelBytes + (8L << 20) + 4L * length, parallelLimit);
+            }
             var decoded = BlockCodec.Decompress(payload,
                 () => new MatchMixModel(png, png, enhanced: true, tuned: true),
                 length => MatchModelBytes + 4L * length, parallelLimit);

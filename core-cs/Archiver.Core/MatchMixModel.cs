@@ -43,6 +43,8 @@ sealed class MatchMixModel : IModel
     private int matchSlot = -1;
 
     private ulong history;
+    private readonly bool wordModel;
+    private uint word, previousWord, classes;
     private int partialByte = 1;
     private int partialNibble = 1;
     private int bitCount;
@@ -69,8 +71,9 @@ sealed class MatchMixModel : IModel
     public MatchMixModel(bool bitContexts = false, bool adaptiveJpeg = false, bool enhanced = false,
         bool scanJpeg = false, bool jointJpeg = false, bool spatialJpeg = false,
         bool tuned = false, bool coefficientJpeg = false, bool edgeJpeg = false,
-        bool directionalJpeg = false, bool linkedJpeg = false)
+        bool directionalJpeg = false, bool linkedJpeg = false, bool wordModel = false)
     {
+        this.wordModel = wordModel;
         this.linkedJpeg = linkedJpeg;
         order0 = new uint[linkedJpeg ? 1 << 20 : 256];
         matchCounters = new uint[linkedJpeg ? 1 << 20 : 64 * 2];
@@ -83,7 +86,7 @@ sealed class MatchMixModel : IModel
         this.jointJpeg = jointJpeg;
         if (scanJpeg) scan = new JpegScan(linkedJpeg);
         this.enhanced = enhanced;
-        distant = enhanced ? new uint[directionalJpeg ? 1 << TableBits : 256 * 256] : [];
+        distant = enhanced ? new uint[directionalJpeg ? 1 << TableBits : wordModel ? 1 << 21 : 256 * 256] : [];
         extraWeights = enhanced ? new int[weights.Length] : [];
         if (enhanced) Array.Fill(distant, CounterStart);
         this.bitContexts = bitContexts;
@@ -178,6 +181,7 @@ sealed class MatchMixModel : IModel
 
         var lengthGroup = matchLength == 0 ? 0 : matchLength < 16 ? 1 : matchLength < 32 ? 2 : 3;
         var group = bitContexts ? recent & 31 : partialByte;
+        if (wordModel) group = (int)(classes & 31) * 8 + bitCount;
         if (scan is { Active: true })
             group = scan.Group * 16 + System.Numerics.BitOperations.Log2(1 + (counters[s2] & 15));
         else if (adaptiveJpeg)
@@ -191,6 +195,8 @@ sealed class MatchMixModel : IModel
         {
             int context = (int)(history & 255);
             distantSlot = (int)((history >> 24) & 255) * 256 + partialByte;
+            if (wordModel)
+                distantSlot = (int)(unchecked(word * 2654435761u) >> 11) ^ partialByte;
             if (directionalJpeg)
             {
                 context = 0;
@@ -329,12 +335,26 @@ sealed class MatchMixModel : IModel
         buffer[position++] = value;
         scan?.Byte(buffer, position);
         history = (history << 8) | value;
+        if (wordModel)
+        {
+            uint ch = (uint)(value | 32);
+            bool letter = ch is >= 97 and <= 122;
+            if (letter) word = unchecked(word * 257 + ch);
+            else if (word != 0)
+            {
+                previousWord = word;
+                word = 0;
+            }
+            uint kind = letter ? 1u : value == 32 ? 2u : value is >= 48 and <= 57 ? 3u : value < 32 ? 4u : 5u;
+            classes = (classes << 3) | kind;
+        }
 
         for (var i = 0; i < HashedCount; i++)
         {
             var hash = ((history & ContextMasks[i]) + (ulong)i + 1) * 0x9E3779B97F4A7C15UL;
             hashes[i] = (uint)(hash >> 32);
         }
+        if (wordModel) hashes[4] = unchecked((word + previousWord * 31) * 2654435761u);
 
         // Продолжаем текущий повтор или ищем новый по последним MinMatchBytes байтам
         if (matchLength > 0 && buffer[matchPointer] == value)
