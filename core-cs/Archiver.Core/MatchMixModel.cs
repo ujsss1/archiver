@@ -44,6 +44,8 @@ sealed class MatchMixModel : IModel
 
     private ulong history;
     private readonly bool wordModel;
+    private readonly bool phraseModel;
+    private uint olderWord, prefixKey;
     private uint word, previousWord, classes;
     private int partialByte = 1;
     private int partialNibble = 1;
@@ -71,8 +73,11 @@ sealed class MatchMixModel : IModel
     public MatchMixModel(bool bitContexts = false, bool adaptiveJpeg = false, bool enhanced = false,
         bool scanJpeg = false, bool jointJpeg = false, bool spatialJpeg = false,
         bool tuned = false, bool coefficientJpeg = false, bool edgeJpeg = false,
-        bool directionalJpeg = false, bool linkedJpeg = false, bool wordModel = false)
+        bool directionalJpeg = false, bool linkedJpeg = false, bool wordModel = false,
+        bool phraseModel = false)
     {
+        this.phraseModel = phraseModel;
+        wordModel |= phraseModel;
         this.wordModel = wordModel;
         this.linkedJpeg = linkedJpeg;
         order0 = new uint[linkedJpeg ? 1 << 20 : 256];
@@ -196,7 +201,7 @@ sealed class MatchMixModel : IModel
             int context = (int)(history & 255);
             distantSlot = (int)((history >> 24) & 255) * 256 + partialByte;
             if (wordModel)
-                distantSlot = (int)(unchecked(word * 2654435761u) >> 11) ^ partialByte;
+                distantSlot = (int)(unchecked((phraseModel ? prefixKey : word) * 2654435761u) >> 11) ^ partialByte;
             if (directionalJpeg)
             {
                 context = 0;
@@ -335,7 +340,11 @@ sealed class MatchMixModel : IModel
         buffer[position++] = value;
         scan?.Byte(buffer, position);
         history = (history << 8) | value;
-        if (wordModel)
+        if (phraseModel)
+        {
+            UpdatePhrase(value);
+        }
+        else if (wordModel)
         {
             uint ch = (uint)(value | 32);
             bool letter = ch is >= 97 and <= 122;
@@ -354,7 +363,12 @@ sealed class MatchMixModel : IModel
             var hash = ((history & ContextMasks[i]) + (ulong)i + 1) * 0x9E3779B97F4A7C15UL;
             hashes[i] = (uint)(hash >> 32);
         }
-        if (wordModel) hashes[4] = unchecked((word + previousWord * 31) * 2654435761u);
+        if (phraseModel)
+        {
+            hashes[3] = unchecked((prefixKey + previousWord * 31) * 2654435761u);
+            hashes[4] = unchecked((prefixKey + previousWord * 31 + olderWord * 997) * 2654435761u);
+        }
+        else if (wordModel) hashes[4] = unchecked((word + previousWord * 31) * 2654435761u);
 
         // Продолжаем текущий повтор или ищем новый по последним MinMatchBytes байтам
         if (matchLength > 0 && buffer[matchPointer] == value)
@@ -399,6 +413,39 @@ sealed class MatchMixModel : IModel
         }
 
         matchTable[matchHash] = position;
+    }
+
+    // Учитываем только уже прочитанные байты. Регистр и граница UTF-8 влияют на прогноз,
+    // сами байты кодируются без изменений, в том числе в некорректном UTF-8.
+    private void UpdatePhrase(byte value)
+    {
+        if (value is 0xD0 or 0xD1)
+        {
+            prefixKey = unchecked(word * 521 + value);
+            classes = (classes << 3) | 6;
+            return;
+        }
+        uint symbol = value;
+        uint lead = (uint)(history >> 8) & 255;
+        if (lead is 0xD0 or 0xD1 && value is >= 128 and <= 191)
+            symbol = ((lead & 31) << 6) | (uint)(value & 63);
+        bool upper = symbol is >= 'A' and <= 'Z' or >= 'А' and <= 'Я' or 'Ё';
+        bool letter = upper || symbol is >= 'a' and <= 'z' or >= 'а' and <= 'я' or 'ё';
+        if (letter)
+        {
+            if (upper) symbol = symbol == 'Ё' ? 'ё' : symbol + 32;
+            word = unchecked(word * 521 + symbol);
+        }
+        else if (word != 0)
+        {
+            olderWord = previousWord;
+            previousWord = word;
+            word = 0;
+        }
+        prefixKey = word;
+        uint kind = upper ? 7u : letter ? 1u : value == 32 ? 2u :
+            value is >= 48 and <= 57 ? 3u : value < 32 ? 4u : 5u;
+        classes = (classes << 3) | kind;
     }
 
     // Один раз на полубайт считаем начало блока из 16 счётчиков: они помещаются в одну строку кэша

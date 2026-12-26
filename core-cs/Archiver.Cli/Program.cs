@@ -20,6 +20,7 @@ try
         ["compress", var input, var output] => Run(input, output, CompressWithReport),
         ["decompress", var input, var output] => Run(input, output, ArchiveCodec.Decompress),
         ["bench", var folder, .. var rest] => Bench(folder, ParseOptions(rest)),
+        ["diagnose", var path] => Diagnose(path),
         ["selftest", var file] => SelfTest(file),
         _ => Usage(),
     };
@@ -90,6 +91,7 @@ static int Bench(string folder, CompressOptions options)
 
     var totalSize = 0L;
     var totalArchive = 0L;
+    var failed = false;
 
     foreach (var file in files)
     {
@@ -106,17 +108,41 @@ static int Bench(string folder, CompressOptions options)
 
         var same = restored.AsSpan().SequenceEqual(data);
         var inLimit = compressSeconds <= limit && decompressSeconds <= limit;
-        var status = !same ? "ОШИБКА" : inLimit ? "ok" : "ПРЕВЫШЕНО";
+        var sizeOk = archive.Length <= 2L * data.Length + 1024;
+        var status = !same ? "ОШИБКА" : !sizeOk ? "РАЗМЕР" : inLimit ? "ok" : "ПРЕВЫШЕНО";
+        var passed = same && inLimit && sizeOk;
+        failed |= !passed;
 
         totalSize += data.Length;
-        totalArchive += archive.Length;
+        totalArchive += passed ? archive.Length : data.Length;
 
         Console.WriteLine($"{Path.GetFileName(file)} | {report.Kind} | {report.Method} | {report.SampleRatio:F3} | {report.Blocks} | {report.PredictedSeconds:F1} | {data.Length} | {archive.Length} | " +
             $"{(double)data.Length / archive.Length:F2} | {compressSeconds:F1} | {decompressSeconds:F1} | {limit:F0} | {same} | {status}");
     }
 
-    Console.WriteLine($"Итог: {(double)totalSize / totalArchive:F3}");
-    return 0;
+    var ratio = totalArchive > 0 ? (double)totalSize / totalArchive : 0;
+    Console.WriteLine($"Итог: {ratio:F3}");
+    return failed ? 1 : 0;
+}
+
+// Полный перебор работает отдельно от обычных замеров скорости и от сервиса.
+static int Diagnose(string path)
+{
+    string[] files = Directory.Exists(path) ? Directory.GetFiles(path) : [path];
+    Array.Sort(files, StringComparer.Ordinal);
+    Console.WriteLine("файл | тип | проверка | метод | проба, Б | архив, Б | сжатие, мс | распаковка, мс | результат");
+    bool failed = false;
+    foreach (string file in files)
+    {
+        var data = File.ReadAllBytes(file);
+        foreach (var row in ArchiveCodec.Diagnose(data))
+        {
+            Console.WriteLine($"{Path.GetFileName(file)} | {row.Kind} | {row.Test} | {row.Method} | " +
+                $"{row.Sample} | {row.Bytes} | {row.EncodeMs:F2} | {row.DecodeMs:F2} | {row.Result}");
+            failed |= row.Result.StartsWith("ошибка", StringComparison.Ordinal);
+        }
+    }
+    return failed ? 1 : 0;
 }
 
 // Каждый испорченный архив должен дать InvalidDataException, а не мусор и не падение
@@ -173,6 +199,7 @@ static int Usage()
           archiver compress   <вход> <выход>      («-» — stdin/stdout)
           archiver decompress <вход> <выход>
           archiver bench      <папка> [--no-filters]
+          archiver diagnose   <файл или папка>    (до 1 МиБ на файл)
           archiver selftest   <файл>
         """);
     return 1;

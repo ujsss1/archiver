@@ -2,6 +2,8 @@
 **/bin/
 **/obj/
 out/
+bench/
+**/*.bak
 .git/
 .github/
 .env
