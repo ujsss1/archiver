@@ -120,9 +120,10 @@ static class Codec
         var high = 0xFFFFFFFFu;
         var code = 0u;
 
+        if (archive.Length < 4) throw new InvalidDataException("Обрезано начало арифметического потока");
         for (var i = 0; i < 4; i++)
         {
-            code = (code << 8) | (position < archive.Length ? archive[position++] : (byte)0);
+            code = (code << 8) | archive[position++];
         }
 
         for (var index = 0; index < result.Length; index++)
@@ -145,12 +146,16 @@ static class Codec
                 {
                     low <<= 8;
                     high = (high << 8) | 255;
-                    code = (code << 8) | (position < archive.Length ? archive[position++] : (byte)0);
+                    if (position == archive.Length) throw new InvalidDataException("Обрезан арифметический поток");
+                    code = (code << 8) | archive[position++];
                 }
             }
 
             result[index] = (byte)value;
         }
+        // Кодер завершает каждый блок четырьмя байтами нижней границы.
+        if (position != archive.Length || code != low)
+            throw new InvalidDataException("Неверное завершение арифметического потока");
     }
 }
 

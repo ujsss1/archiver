@@ -8,8 +8,12 @@ internal static class RecordShuffleAdaptive
     private const int MinProbeBytes = 4 * 1024;
     private const int MaxProbeBytes = 128 * 1024;
 
-    public static byte[]? TryEncode(byte[] data, bool compact = false)
+    public static byte[]? TryEncode(byte[] data, bool compact = false) =>
+        TryEncode(data, out _, compact);
+
+    public static byte[]? TryEncode(byte[] data, out int alternative, bool compact = false)
     {
+        alternative = 0;
         if (data.Length < MinProbeBytes || data.Length > int.MaxValue - HeaderBytes)
         {
             return null;
@@ -20,16 +24,35 @@ internal static class RecordShuffleAdaptive
         var bestBits = rawBits - 0.20;
         var bestWidth = 0;
         var bestMask = 0UL;
+        var shortScore = bestBits;
+        int shortWidth = 0;
+        double runnerUp = double.MaxValue;
+        int secondWidth = 0;
 
         for (var width = 2; width <= MaxWidth; width++)
         {
             var (bits, mask) = Score(sample, width);
+            // Соседние кратные ширины иногда почти равны по энтропии,
+            // но при упаковке целых полей дают разную цену заголовков.
+            double penalized = bits + width * 32.0 / sample.Length;
+            if (penalized < shortScore)
+            {
+                shortScore = penalized;
+                shortWidth = width;
+            }
             if (compact) bits += width * 16.0 / sample.Length;
             if (bits < bestBits)
             {
+                runnerUp = bestBits;
+                secondWidth = bestWidth;
                 bestBits = bits;
                 bestWidth = width;
                 bestMask = mask;
+            }
+            else if (bits < runnerUp)
+            {
+                runnerUp = bits;
+                secondWidth = width;
             }
         }
 
@@ -38,6 +61,10 @@ internal static class RecordShuffleAdaptive
             return null;
         }
 
+        if (shortWidth != 0 && shortWidth != bestWidth)
+            alternative = shortWidth;
+        else if (runnerUp - bestBits < 0.04)
+            alternative = secondWidth;
         var encoded = new byte[data.Length + HeaderBytes];
         encoded[0] = (byte)bestWidth;
         BinaryPrimitives.WriteUInt64LittleEndian(encoded.AsSpan(1), bestMask);
@@ -125,6 +152,71 @@ internal static class RecordShuffleAdaptive
         }
 
         return sample;
+    }
+
+    // Вторая разность полезна, когда меняется само приращение счётчика.
+    // Сравниваем остатки для каждого столбца, сохраняя исходный вариант при равенстве.
+    public static (byte[] Records, ulong Second) PredictColumns(byte[] data, int width)
+    {
+        int rows = data.Length / width;
+        var records = new byte[data.Length + HeaderBytes];
+        records[0] = (byte)width;
+        ulong first = 0, second = 0;
+        Span<int> counts = stackalloc int[3 * 256];
+        for (int col = 0; col < width; col++)
+        {
+            counts.Clear();
+            int previous = 0, step = 0;
+            for (int i = col; i < rows * width; i += width)
+            {
+                int value = data[i];
+                int delta = (value - previous) & 255;
+                counts[value]++;
+                counts[256 + delta]++;
+                counts[512 + ((delta - step) & 255)]++;
+                step = delta;
+                previous = value;
+            }
+            double rawBits = Entropy(counts[..256], rows);
+            double firstBits = Entropy(counts[256..512], rows);
+            double secondBits = Entropy(counts[512..], rows);
+            if (Math.Min(firstBits, secondBits) < rawBits)
+            {
+                first |= 1UL << col;
+                if (secondBits < firstBits) second |= 1UL << col;
+            }
+        }
+        BinaryPrimitives.WriteUInt64LittleEndian(records.AsSpan(1), first);
+        Transform(data, records.AsSpan(HeaderBytes), width, first, encode: true);
+        if (second != 0) ApplySecond(records, second, encode: true);
+        return (records, second);
+    }
+
+    public static void ApplySecond(byte[] records, ulong mask, bool encode)
+    {
+        if (records.Length < HeaderBytes)
+            throw new InvalidDataException("Обрезан заголовок вторых разностей");
+        int width = records[0];
+        ulong first = BinaryPrimitives.ReadUInt64LittleEndian(records.AsSpan(1));
+        if (width < 2 || width > MaxWidth || records.Length - HeaderBytes < 2 * width ||
+            mask == 0 || (mask & ~first) != 0 || (width < MaxWidth && first >> width != 0))
+            throw new InvalidDataException("Неверная маска вторых разностей");
+        int rows = (records.Length - HeaderBytes) / width;
+        for (int col = 0; col < width; col++)
+        {
+            if ((mask & (1UL << col)) == 0) continue;
+            var lane = records.AsSpan(HeaderBytes + col * rows, rows);
+            if (encode)
+            {
+                for (int i = rows - 1; i > 0; i--)
+                    lane[i] = unchecked((byte)(lane[i] - lane[i - 1]));
+            }
+            else
+            {
+                for (int i = 1; i < rows; i++)
+                    lane[i] = unchecked((byte)(lane[i] + lane[i - 1]));
+            }
+        }
     }
 
     public static ulong RawMask(byte[] records)

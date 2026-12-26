@@ -19,7 +19,7 @@ public sealed record CompressOptions(bool UseFilters = true, int? ForceBlocks = 
 // PredictedSeconds — прогноз времени распаковки одним блоком по скорости пробы.
 public readonly record struct CompressReport(string Kind, string Method, double SampleRatio, int Blocks, double PredictedSeconds);
 
-public static class ArchiveCodec
+public static partial class ArchiveCodec
 {
     private const byte Signature = 0xA0;
     private const byte SignatureMask = 0xF0;
@@ -39,7 +39,7 @@ public static class ArchiveCodec
     private const byte MatchAdaptiveRecordsMethod = 10; // двоичные записи с подбором длины и дельтами
     private const byte MatchCsvDerivedTotalMethod = 11; // вычисляемый столбец total в CSV
     private const byte PackedSalesMethod = 12; // смешанная упаковка таблиц продаж
-    private const byte PrefixedCsvMethod = 13;
+    private const byte PrefixedMethod = 13;
     private const byte JsonColumnsMethod = 14;
     private const byte JpegMethod = 15;
     private const int PrefixBytes = 16;
@@ -83,18 +83,29 @@ public static class ArchiveCodec
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var kind = TypeDetector.Detect(data);
 
-        if (kind == FileKind.Empty)
+        if (data.Length <= 6)
         {
             report = new CompressReport(kind.ToString(), MethodName(StoreMethod), 0, 0, 0);
             return WithHeader(StoreMethod, data, data);
+        }
+
+        var sparse = options.UseFilters && options.ForceBlocks is null &&
+            kind is FileKind.Binary or FileKind.Compressed
+            ? SparseBytes.TryEncode(data, data.Length) : null;
+        if (sparse is not null && sparse.Length < 12)
+        {
+            report = new CompressReport(kind.ToString(), MethodName(MatchRecords8Method, sparse), 0, 0, 0);
+            return WithHeader(MatchRecords8Method, data, sparse);
         }
 
         // Кандидаты: метод + данные, которые он будет сжимать (исходные или после фильтра).
         // Уже сжатым форматам старая модель не нужна: проверяем только, есть ли смысл сжимать вообще.
         var candidates = new List<(byte Method, byte[] Data)>();
         byte[]? packedCsv = null;
+        byte[]? prefixed = null;
         byte[]? dictionaryColumns = null;
         var packedCsvMethod = PackedCsvMethod;
+        int alternativeWidth = 0;
 
         switch (kind)
         {
@@ -115,12 +126,18 @@ public static class ArchiveCodec
                     var body = data[PrefixBytes..];
                     if (TypeDetector.Detect(body) == FileKind.Csv)
                     {
-                        var inner = CompressCore(body, options, out report, false);
+                        var inner = CompressCore(body, options, out var innerReport, false);
                         if (inner.Length + PrefixBytes < data.Length)
                         {
-                            report = report with { Method = MethodName(PrefixedCsvMethod) };
-                            return WithHeader(PrefixedCsvMethod, data,
-                                [.. data.AsSpan(0, PrefixBytes), .. inner]);
+                            prefixed = [.. data.AsSpan(0, PrefixBytes), .. inner];
+                            // Если начало разрушило таблицу, у целого файла нет кандидатов по полям.
+                            if (columns is null || (inner[0] & ~SignatureMask) == PackedSalesMethod ||
+                                data.Length > 1024 * 1024 ||
+                                System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds > LimitBaseSeconds * 0.25)
+                            {
+                                report = innerReport with { Method = MethodName(PrefixedMethod, prefixed) };
+                                return WithHeader(PrefixedMethod, data, prefixed);
+                            }
                         }
                     }
                 }
@@ -179,7 +196,7 @@ public static class ArchiveCodec
                         candidates.Add((MatchRecords8Method, RecordShuffle8.Encode(data)));
                     }
 
-                    var adaptive = RecordShuffleAdaptive.TryEncode(data);
+                    var adaptive = RecordShuffleAdaptive.TryEncode(data, out alternativeWidth);
                     if (adaptive is not null)
                     {
                         candidates.Add((MatchAdaptiveRecordsMethod, adaptive));
@@ -335,10 +352,21 @@ public static class ArchiveCodec
             }
         }
 
+        if (prefixed is not null && (packedCsv is null || prefixed.Length < packedCsv.Length))
+        {
+            packedCsv = prefixed;
+            packedCsvMethod = PrefixedMethod;
+        }
+
         if (best < 0)
         {
+            if (sparse != null)
+            {
+                report = new CompressReport(kind.ToString(), MethodName(MatchRecords8Method, sparse), bestProbeRatio, 0, 0);
+                return WithHeader(MatchRecords8Method, data, sparse);
+            }
             var fallbackMethod = packedCsv is null ? StoreMethod : packedCsvMethod;
-            report = new CompressReport(kind.ToString(), MethodName(fallbackMethod), bestProbeRatio, 0, bestProbeSeconds);
+            report = new CompressReport(kind.ToString(), MethodName(fallbackMethod, packedCsv), bestProbeRatio, 0, bestProbeSeconds);
             return WithHeader(fallbackMethod, data, packedCsv ?? data);
         }
 
@@ -423,7 +451,8 @@ public static class ArchiveCodec
         // Ноль перед числом блоков обозначает обновлённую модель.
         if (bestMethod == JpegMethod || best >= originalCount) payload = [0, .. payload];
 
-        if (bestMethod == MatchMethod && blocks == 1)
+        if (blocks == 1 && (bestMethod == MatchMethod ||
+            (kind == FileKind.Text && data.Length <= 1024 * 1024 && HasLatinWords(data))))
         {
             bool png = options.UseFilters && data.AsSpan(0, Math.Min(data.Length, 64))
                 .IndexOf((ReadOnlySpan<byte>)[137, 80, 78, 71, 13, 10, 26, 10]) >= 0;
@@ -438,7 +467,10 @@ public static class ArchiveCodec
                 var second = BlockCodec.Compress(input, 1,
                     () => new MatchMixModel(png, png, enhanced: true, tuned: true));
                 if (second.Length + (png ? 3 : 2) < payload.Length)
+                {
+                    bestMethod = MatchMethod;
                     payload = png ? [0, 0, 0, .. second] : [0, 0, .. second];
+                }
                 if (!png && kind == FileKind.Text && data.Length <= 8 * 1024 * 1024 &&
                     HasLatinWords(data) &&
                     System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < 0.5 * limit &&
@@ -446,12 +478,92 @@ public static class ArchiveCodec
                 {
                     var words = BlockCodec.Compress(data, 1,
                         () => new MatchMixModel(enhanced: true, tuned: true, wordModel: true));
-                    if (words.Length + 4 < payload.Length) payload = [0, 0, 0, 0, .. words];
+                    if (words.Length + 4 < payload.Length)
+                    {
+                        bestMethod = MatchMethod;
+                        payload = [0, 0, 0, 0, .. words];
+                    }
                 }
             }
         }
 
-        if (dictionaryColumns is not null && packedCsv is null)
+        // Модель столбцов может выиграть, даже если исходная проба предпочла обычный текстовый контекст.
+        if (kind == FileKind.Binary && blocks == 1 && options.UseFilters &&
+            data.Length is >= 4096 and <= 1024 * 1024 &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < LimitBaseSeconds * 0.4)
+        {
+            var adaptive = candidates.Find(c => c.Method == MatchAdaptiveRecordsMethod).Data;
+            if (adaptive is not null)
+            {
+                int width = adaptive[0];
+                var (records, secondMask) = RecordShuffleAdaptive.PredictColumns(data, width);
+                var raw = RecordShuffleAdaptive.RawMask(records);
+                var encoded = BlockCodec.Compress(records, 1, () => new RecordModel(records.Length, raw));
+                // После маски несжатых столбцов раньше всегда шла единица (один блок).
+                // Ноль перед ней означает ещё одну маску для вторых разностей.
+                int offset = secondMask == 0 ? 9 : 18;
+                if (offset + encoded.Length < payload.Length)
+                {
+                    bestMethod = MatchAdaptiveRecordsMethod;
+                    payload = new byte[offset + encoded.Length];
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(1), raw);
+                    if (secondMask != 0)
+                        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(10), secondMask);
+                    encoded.CopyTo(payload, offset);
+                }
+                foreach (int recordWidth in new[] { width, alternativeWidth })
+                {
+                    if (recordWidth == 0) break;
+                    foreach (int prefix in new[] { 0, PrefixBytes })
+                    {
+                        if (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds >= LimitBaseSeconds * 0.5)
+                            break;
+                        var packed = PackedRecords.TryEncode(data, recordWidth, prefix, payload.Length);
+                        if (packed is null) continue;
+                        bestMethod = MatchAdaptiveRecordsMethod;
+                        payload = packed;
+                    }
+                }
+            }
+        }
+
+        if (kind == FileKind.Text && options.UseFilters && blocks == 1 &&
+            data.Length is >= 128 and <= 1024 * 1024 &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < LimitBaseSeconds * 0.4 &&
+            PackedWords.TryEncode(data, payload.Length) is { } wordsPayload)
+        {
+            bestMethod = ContextMethod;
+            payload = wordsPayload;
+        }
+
+        if (kind == FileKind.Text && blocks == 1 && data.Length is >= 2048 and <= 1024 * 1024 &&
+            HasCyrillic(data) &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < LimitBaseSeconds * 0.4 &&
+            Math.Min(3L << 30, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes) - GC.GetTotalMemory(false) >
+                (520L << 20) + MatchModelBytes + 9L * data.Length)
+        {
+            var phrase = BlockCodec.Compress(data, 1,
+                () => new MatchMixModel(enhanced: true, tuned: true, phraseModel: true));
+            if (phrase.Length + 5 < payload.Length)
+            {
+                bestMethod = MatchMethod;
+                payload = [0, 0, 0, 0, 0, .. phrase];
+            }
+        }
+
+        if (kind == FileKind.Json && options.UseFilters && blocks == 1 &&
+            data.Length is >= 128 and <= 1024 * 1024 &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < LimitBaseSeconds * 0.4)
+        {
+            var packed = JsonPackedRows.TryEncode(data, payload.Length);
+            if (packed is not null)
+            {
+                bestMethod = JsonColumnsMethod;
+                payload = packed;
+            }
+        }
+
+        if (dictionaryColumns is not null)
         {
             var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
             var limit = LimitBaseSeconds + LimitSecondsPerMegabyte * data.Length / 1_000_000.0;
@@ -459,21 +571,44 @@ public static class ArchiveCodec
             var free = budget - (512L << 20) - GC.GetTotalMemory(false);
             if (elapsed < 0.5 * limit && free > (32L << 20) + 10L * data.Length)
             {
-                packedCsv = CsvPackedIntegers.TryEncode(dictionaryColumns,
-                    Math.Min(payload.Length, data.Length), out _, allowDictionary: true);
-                packedCsvMethod = PackedCsvCyclesMethod;
+                int current = Math.Min(payload.Length, packedCsv?.Length ?? data.Length);
+                var dictionary = CsvPackedIntegers.TryEncode(dictionaryColumns, current, out _, allowDictionary: true);
+                if (dictionary != null && dictionary.Length < current)
+                {
+                    packedCsv = dictionary;
+                    packedCsvMethod = PackedCsvCyclesMethod;
+                }
+            }
+        }
+
+        if (options.UseFilters && blocks == 1 && kind is FileKind.Text or FileKind.Json or FileKind.Csv &&
+            data.Length is >= 128 and <= 1024 * 1024 &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds < LimitBaseSeconds * 0.6)
+        {
+            int current = Math.Min(payload.Length, packedCsv?.Length ?? data.Length);
+            byte separator = kind == FileKind.Json ? (byte)'}' : (byte)'\n';
+            var template = TemplateRows.TryEncode(data, separator, current);
+            if (template != null && template.Length < current)
+            {
+                bestMethod = ContextCsvMethod;
+                payload = template;
             }
         }
 
         if (packedCsv is not null && packedCsv.Length < payload.Length)
         {
-            report = new CompressReport(kind.ToString(), MethodName(packedCsvMethod), 0, 0, 0);
+            report = new CompressReport(kind.ToString(), MethodName(packedCsvMethod, packedCsv), 0, 0, 0);
             return WithHeader(packedCsvMethod, data, packedCsv);
         }
 
-        // Страховка: архив не должен быть больше исходника (лимит арены — 2 × размер + 1024)
+        if (sparse is not null && sparse.Length < payload.Length)
+        {
+            bestMethod = MatchRecords8Method;
+            payload = sparse;
+        }
+        // Если ни один вариант не уменьшил данные, записываем их с обычным заголовком.
         var method = payload.Length < data.Length ? bestMethod : StoreMethod;
-        report = new CompressReport(kind.ToString(), MethodName(method), bestRatio, blocks, predictedSeconds);
+        report = new CompressReport(kind.ToString(), MethodName(method, payload), bestRatio, blocks, predictedSeconds);
         return method == StoreMethod ? WithHeader(StoreMethod, data, data) : WithHeader(method, data, payload);
     }
 
@@ -537,18 +672,28 @@ public static class ArchiveCodec
         var payload = archive.AsMemory(HeaderBytes);
         byte[] data;
 
+        bool packedJson = method == JsonColumnsMethod && !payload.IsEmpty && payload.Span[0] == 0;
+        bool packedRecords = method == MatchAdaptiveRecordsMethod && PackedRecords.IsPacked(payload.Span);
+        bool sparse = method == MatchRecords8Method && payload.Span is [0, ..];
+        bool templates = method == ContextCsvMethod && payload.Span is [0, 0, ..];
         try
         {
             data = method switch
             {
                 StoreMethod => payload.ToArray(),
-                PrefixedCsvMethod => DecodePrefixedCsv(payload),
+                ContextMethod when !payload.IsEmpty && payload.Span[0] == 0 =>
+                    PackedWords.Decode(archive, HeaderBytes),
+                PrefixedMethod => DecodePrefixed(payload),
                 PackedSalesMethod => CsvPackedSales.Decode(
                     archive, HeaderBytes,
                     DecompressionBudgetBytes - archive.Length),
                 PackedCsvMethod or PackedCsvCyclesMethod => CsvPackedIntegers.Decode(
                     archive, HeaderBytes, DecompressionBudgetBytes - archive.Length,
                     allowCycles: method == PackedCsvCyclesMethod),
+                JsonColumnsMethod when packedJson => JsonPackedRows.Decode(archive, HeaderBytes),
+                MatchAdaptiveRecordsMethod when packedRecords => PackedRecords.Decode(archive, HeaderBytes),
+                MatchRecords8Method when sparse => SparseBytes.Decode(archive, HeaderBytes),
+                ContextCsvMethod when templates => TemplateRows.Decode(archive, HeaderBytes),
                 _ => DecompressBlocks(payload, method),
             };
 
@@ -556,13 +701,14 @@ public static class ArchiveCodec
             data = method switch
             {
                 MatchX86Method => X86Filter.Decode(data),
-                JsonColumnsMethod => RestoreJson(data, DecompressionBudgetBytes - archive.Length),
-                ContextCsvMethod or MatchCsvMethod or MatchCsvDeltaMethod =>
+                JsonColumnsMethod when !packedJson => RestoreJson(data, DecompressionBudgetBytes - archive.Length),
+                ContextCsvMethod or MatchCsvMethod or MatchCsvDeltaMethod when !templates =>
                     CsvColumns.Decode(
                         data, DecompressionBudgetBytes - archive.Length,
                         restoreNumericDeltas: method == MatchCsvDeltaMethod),
-                MatchRecords8Method => RecordShuffle8.Decode(data),
-                MatchAdaptiveRecordsMethod => RecordShuffleAdaptive.Decode(data, DecompressionBudgetBytes - archive.Length),
+                MatchRecords8Method when !sparse => RecordShuffle8.Decode(data),
+                MatchAdaptiveRecordsMethod when !packedRecords =>
+                    RecordShuffleAdaptive.Decode(data, DecompressionBudgetBytes - archive.Length),
                 MatchCsvDerivedTotalMethod => CsvDerivedTotal.Decode(data, DecompressionBudgetBytes - archive.Length),
                 _ => data,
             };
@@ -581,12 +727,12 @@ public static class ArchiveCodec
         return data;
     }
 
-    private static byte[] DecodePrefixedCsv(ReadOnlyMemory<byte> payload)
+    private static byte[] DecodePrefixed(ReadOnlyMemory<byte> payload)
     {
         if (payload.Length < PrefixBytes + HeaderBytes ||
-            payload.Span[PrefixBytes] == (Signature | PrefixedCsvMethod))
+            payload.Span[PrefixBytes] == (Signature | PrefixedMethod))
         {
-            throw new InvalidDataException("Некорректный архив CSV с префиксом");
+            throw new InvalidDataException("Некорректный архив с префиксом");
         }
 
         var body = Decompress(payload[PrefixBytes..].ToArray());
@@ -596,27 +742,45 @@ public static class ArchiveCodec
     // Название метода, которым сжат архив (для журнала и таблиц)
     public static string MethodName(byte[] archive)
     {
-        return archive.Length == 0 ? "неизвестно" : MethodName((byte)(archive[0] & ~SignatureMask));
+        if (archive.Length < HeaderBytes) return "неизвестно";
+        return MethodName((byte)(archive[0] & ~SignatureMask), archive.AsSpan(HeaderBytes));
     }
 
-    private static string MethodName(byte method)
+    private static string MethodName(byte method, ReadOnlySpan<byte> payload = default)
     {
         return method switch
         {
             StoreMethod => "без сжатия",
+            MatchMethod when payload is [0, 0, 0, 0, 0, ..] => "CM с двумя словами и UTF-8",
+            MatchMethod when payload is [0, 0, 0, 0, ..] => "CM со словами",
+            MatchMethod when payload is [0, 0, 0, ..] => "PNG + битовые контексты",
+            MatchMethod when payload is [0, 0, ..] => "CM match с настройкой весов",
+            MatchMethod when payload is [0, ..] => "CM match с дальним контекстом",
             MatchMethod => "CM match",
+            ContextMethod when payload is [0, ..] => "словарь слов",
             ContextMethod => "CM 1-6",
             MatchX86Method => "x86 + CM match",
+            ContextCsvMethod when payload is [0, 0, ..] => "шаблоны строк и числовые поля",
+            ContextCsvMethod or MatchCsvMethod or MatchCsvDeltaMethod when payload is [0, ..] =>
+                "модель полей CSV",
             ContextCsvMethod => "столбцы + CM 1-6",
             MatchCsvMethod => "столбцы + CM match",
+            MatchRecords8Method when payload is [0, 0, ..] => "серии одинаковых байтов",
+            MatchRecords8Method when payload is [0, ..] => "расстояния между ненулевыми байтами",
             MatchRecords8Method => "записи по 8 байт + CM match",
             MatchCsvDeltaMethod => "числовые дельты CSV + CM match",
             PackedCsvMethod => "битовая упаковка целых чисел CSV",
             PackedCsvCyclesMethod => "упаковка CSV с циклами и словарями",
+            MatchAdaptiveRecordsMethod when PackedRecords.IsPacked(payload) => "целочисленные поля записей",
+            MatchAdaptiveRecordsMethod when payload.Length > 9 && payload[0] == 0 && payload[9] == 0 =>
+                "столбцы записей со вторыми разностями",
+            MatchAdaptiveRecordsMethod when payload is [0, ..] => "столбцы записей с поиском периодов",
             MatchAdaptiveRecordsMethod => "записи с подбором длины и дельтами + CM match",
             MatchCsvDerivedTotalMethod => "вычисляемый столбец total в CSV + CM match",
+            PackedSalesMethod when CsvPackedSales.HasColumns(payload) => "цены по товарам и пары город/менеджер",
             PackedSalesMethod => "смешанная битовая упаковка таблиц продаж",
-            PrefixedCsvMethod => "CSV с префиксом 16 байт",
+            PrefixedMethod => "префикс 16 байт",
+            JsonColumnsMethod when payload is [0, ..] => "числовые столбцы и словари JSON",
             JsonColumnsMethod => "столбцы JSON + CM match",
             JpegMethod => "JPEG + битовые контексты",
             _ => "неизвестно",
@@ -655,6 +819,14 @@ public static class ArchiveCodec
             : BlockCodec.Compress(data, blocks, () => new ContextMixingModel());
     }
 
+    private static bool HasCyrillic(ReadOnlySpan<byte> data)
+    {
+        int size = Math.Min(4096, data.Length), count = 0;
+        for (int i = 1; i < size; i++)
+            if (data[i - 1] is 0xD0 or 0xD1 && data[i] is >= 128 and <= 191) count++;
+        return count * 16 >= size;
+    }
+
     private static bool HasLatinWords(ReadOnlySpan<byte> data)
     {
         int size = Math.Min(4096, data.Length);
@@ -681,13 +853,20 @@ public static class ArchiveCodec
         var marked = !payload.IsEmpty && payload.Span[0] == 0;
         if (marked && method == MatchAdaptiveRecordsMethod)
         {
-            if (payload.Length < 11 || payload.Span[9] != 1)
+            int offset = payload.Length > 9 && payload.Span[9] == 0 ? 18 : 9;
+            if (payload.Length < offset + 2 || payload.Span[offset] != 1)
                 throw new InvalidDataException("Неверный заголовок модели записей");
             ulong raw = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(payload.Span[1..]);
-            int length = Codec.ReadDecompressedLength(payload.Span[10..], out _);
+            int length = Codec.ReadDecompressedLength(payload.Span[(offset + 1)..], out _);
             if (length < 13 || length > 8 * 1024 * 1024 + 9)
                 throw new InvalidDataException("Неверная длина двоичных записей");
-            return BlockCodec.Decompress(payload[9..], () => new RecordModel(length, raw), _ => 4096L, 1);
+            var records = BlockCodec.Decompress(payload[offset..], () => new RecordModel(length, raw), _ => 4096L, 1);
+            if (offset == 18)
+            {
+                ulong mask = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(payload.Span[10..]);
+                RecordShuffleAdaptive.ApplySecond(records, mask, encode: false);
+            }
+            return records;
         }
         if (marked && (method is ContextCsvMethod or MatchCsvMethod or MatchCsvDeltaMethod))
             return BlockCodec.Decompress(payload[1..], () => new CsvFieldModel(), _ => 9L << 20, 1);
@@ -702,8 +881,9 @@ public static class ArchiveCodec
             if (png) payload = payload[1..];
             if (png && !payload.IsEmpty && payload.Span[0] == 0)
             {
-                return BlockCodec.Decompress(payload[1..],
-                    () => new MatchMixModel(enhanced: true, tuned: true, wordModel: true),
+                bool phrase = payload.Length > 1 && payload.Span[1] == 0;
+                return BlockCodec.Decompress(payload[(phrase ? 2 : 1)..],
+                    () => new MatchMixModel(enhanced: true, tuned: true, wordModel: true, phraseModel: phrase),
                     length => MatchModelBytes + (8L << 20) + 4L * length, parallelLimit);
             }
             var decoded = BlockCodec.Decompress(payload,
@@ -764,7 +944,6 @@ public static class ArchiveCodec
         return output.Length;
     }
 
-    // Три кусочка: начало, середина и конец. Так проще заметить, если файл неоднороден
     private static byte[]? TryJsonColumns(byte[] data)
     {
         int last = Array.LastIndexOf(data, (byte)'}');

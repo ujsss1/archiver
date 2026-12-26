@@ -10,6 +10,12 @@ internal static class CsvPackedSales
     private const int MaxDictionary = 4096;
     private const int MaxField = 1024;
     private const int MaxBytes = 110_000_000;
+    private const int ColumnFlag = 4;
+    private const int MaxColumnRows = 65536;
+    private const int FlagsOffset = 7 * sizeof(int) + sizeof(long);
+
+    public static bool HasColumns(ReadOnlySpan<byte> payload) =>
+        payload.Length > FlagsOffset && (payload[FlagsOffset] & ColumnFlag) != 0;
 
     private static readonly CultureInfo Culture =
         CultureInfo.InvariantCulture;
@@ -64,7 +70,7 @@ internal static class CsvPackedSales
     }
 
     public static byte[]? TryEncode(
-        byte[] source, int maxPayloadLength)
+        byte[] source, int maxPayloadLength, Action<string, int>? measure = null)
     {
         if (source.Length > MaxBytes ||
             maxPayloadLength <= 0 ||
@@ -76,7 +82,7 @@ internal static class CsvPackedSales
 
         try
         {
-            return Encode(source, maxPayloadLength);
+            return Encode(source, maxPayloadLength, measure);
         }
         catch (Exception e) when (
             e is FormatException or OverflowException
@@ -88,7 +94,7 @@ internal static class CsvPackedSales
     }
 
     private static byte[]? Encode(
-        byte[] source, int maxPayloadLength)
+        byte[] source, int maxPayloadLength, Action<string, int>? measure)
     {
         var text = Utf8.GetString(source);
         using var reader = new StringReader(text);
@@ -239,11 +245,20 @@ internal static class CsvPackedSales
 
         var flags = (crlf ? 1 : 0) |
                     (finalNewline ? 2 : 0);
+        var groupedBytes = ((rows.Count + 2L) / 3 * width + 7) / 8;
+        var columns = rows.Count <= MaxColumnRows
+            ? PackColumns(rows, dictionaries[1].Count, dictionaries[3].Count, minGap, minimum, measure)
+            : null;
+        if (columns != null && columns.Length < groupedBytes)
+            flags |= ColumnFlag;
 
         writer.Write(flags);
+        measure?.Invoke("заголовок продаж", (int)output.Length);
+        measure?.Invoke("группы по три строки", (int)groupedBytes);
 
         foreach (var dictionary in dictionaries)
         {
+            long start = output.Length;
             writer.Write((ushort)dictionary.Count);
 
             foreach (var item in dictionary.OrderBy(
@@ -254,21 +269,36 @@ internal static class CsvPackedSales
                 writer.Write((ushort)bytes.Length);
                 writer.Write(bytes);
             }
+            measure?.Invoke($"словарь {Array.IndexOf(dictionaries, dictionary)}", (int)(output.Length - start));
         }
 
+        measure?.Invoke("минимумы цен", sizeof(int) * dictionaries[1].Count);
         for (var i = 0; i < dictionaries[1].Count; i++)
         {
             writer.Write(minimum[i]);
         }
 
-        if (output.Length >= maxPayloadLength)
+        if (output.Length + ((flags & ColumnFlag) != 0 ? columns!.Length : groupedBytes) >= maxPayloadLength)
         {
             return null;
         }
 
+        if ((flags & ColumnFlag) != 0)
+            writer.Write(columns!);
+        else
+            WriteGroups(writer, rows, dictionaries, minGap, priceRange, minimum, width, radix);
+
+        var packed = output.ToArray();
+        var restored = Decode(packed, 0, Archiver.ArchiveCodec.DecompressionBudgetBytes - packed.Length);
+        return restored.AsSpan().SequenceEqual(source) ? packed : null;
+    }
+
+    private static void WriteGroups(BinaryWriter writer, List<Row> rows,
+        Dictionary<string, int>[] dictionaries, int minGap, int priceRange, int[] minimum,
+        int width, ulong radix)
+    {
         UInt128 buffer = 0;
         var available = 0;
-
         for (var start = 0; start < rows.Count; start += 3)
         {
             UInt128 group = 0;
@@ -311,10 +341,6 @@ internal static class CsvPackedSales
                 available -= 8;
             }
 
-            if (output.Length >= maxPayloadLength)
-            {
-                return null;
-            }
         }
 
         if (available > 0)
@@ -322,22 +348,87 @@ internal static class CsvPackedSales
             writer.Write((byte)buffer);
         }
 
-        if (output.Length >= maxPayloadLength)
+    }
+
+    // У каждого товара свой разброс цен. Внутри товара сохраняем порядок строк.
+    // Пары город/менеджер кодируем через список реально встретившихся сочетаний.
+    private static byte[] PackColumns(List<Row> rows, int products, int managers,
+        int minGap, int[] minimum, Action<string, int>? measure)
+    {
+        using var output = new MemoryStream();
+        using var writer = new BinaryWriter(output);
+        var prices = Enumerable.Range(0, products).Select(_ => new List<uint>()).ToArray();
+        var pairs = new Dictionary<uint, uint>();
+        var ids = new uint[rows.Count];
+        for (int i = 0; i < rows.Count; i++)
         {
-            return null;
+            var row = rows[i];
+            prices[row.Product].Add((uint)(row.Price - minimum[row.Product]));
+            uint key = (uint)(row.City * managers + row.Manager);
+            if (!pairs.TryGetValue(key, out uint id))
+            {
+                id = (uint)pairs.Count;
+                pairs.Add(key, id);
+            }
+            ids[i] = id;
+        }
+        long start = 0;
+        void Record(string name)
+        {
+            measure?.Invoke(name, (int)(output.Length - start));
+            start = output.Length;
+        }
+        CsvIntegerColumn.Write(writer, rows.Skip(1).Select(r => (uint)(r.Gap - minGap)).ToArray());
+        Record("время");
+        CsvIntegerColumn.Write(writer, rows.Select(r => (uint)r.Product).ToArray());
+        Record("товар");
+        CsvIntegerColumn.Write(writer, rows.Select(r => (uint)r.Quantity).ToArray());
+        Record("количество");
+        writer.Write(pairs.Count);
+        CsvIntegerColumn.Write(writer, pairs.OrderBy(p => p.Value).Select(p => p.Key).ToArray());
+        Record("словарь пар");
+        CsvIntegerColumn.Write(writer, ids);
+        Record("город и менеджер");
+        foreach (var list in prices)
+            CsvIntegerColumn.Write(writer, list.ToArray());
+        Record("остатки цен");
+        return output.ToArray();
+    }
+
+    private static Row[] ReadColumns(BinaryReader reader, int count, string[][] dictionaries,
+        int gapRange, int priceRange)
+    {
+        if (count > MaxColumnRows) throw Invalid();
+        uint[] ReadValues(int size, int range)
+        {
+            if (size <= 0 || size > count) throw Invalid();
+            var values = new uint[size];
+            CsvIntegerColumn.Read(reader, values, allowCycles: true);
+            foreach (var value in values)
+                if (value >= range) throw Invalid();
+            return values;
         }
 
-        var packed = output.ToArray();
-
-        // Используем метод только при точном восстановлении.
-        var restored = Decode(
-            packed, 0,
-            Archiver.ArchiveCodec.DecompressionBudgetBytes
-                - packed.Length);
-
-        return restored.AsSpan().SequenceEqual(source)
-            ? packed
-            : null;
+        int managers = dictionaries[3].Length;
+        var gaps = ReadValues(count - 1, gapRange);
+        var products = ReadValues(count, dictionaries[1].Length);
+        var quantities = ReadValues(count, dictionaries[2].Length);
+        var pairs = ReadValues(reader.ReadInt32(), dictionaries[0].Length * managers);
+        var ids = ReadValues(count, pairs.Length);
+        var positions = new int[dictionaries[1].Length];
+        foreach (var product in products) positions[product]++;
+        var prices = positions.Select(n => ReadValues(n, priceRange)).ToArray();
+        Array.Clear(positions);
+        var result = new Row[count];
+        for (int i = 0; i < count; i++)
+        {
+            int pair = (int)pairs[ids[i]];
+            int product = (int)products[i];
+            int priceOffset = (int)prices[product][positions[product]++];
+            result[i] = new Row(i == 0 ? 0 : (int)gaps[i - 1], pair / managers,
+                product, (int)quantities[i], priceOffset, pair % managers);
+        }
+        return result;
     }
 
     private static int Take(ref ulong code, int range)
@@ -369,7 +460,7 @@ internal static class CsvPackedSales
             count < 2 || count > length / 30 ||
             firstId < 0 || minGap < 0 ||
             gapRange < 1 || priceRange < 1 ||
-            (flags & ~3) != 0 ||
+            (flags & ~(3 | ColumnFlag)) != 0 ||
             date.Ticks % TimeSpan.TicksPerMinute != 0 ||
             length + (64L << 20) > budget)
         {
@@ -439,7 +530,10 @@ internal static class CsvPackedSales
         var expectedBytes =
             (((count + 2L) / 3) * width + 7) / 8;
 
-        if (input.Length - input.Position != expectedBytes)
+        var columns = (flags & ColumnFlag) != 0
+            ? ReadColumns(reader, count, dictionaries, gapRange, priceRange)
+            : null;
+        if (columns is null && input.Length - input.Position != expectedBytes)
         {
             throw Invalid();
         }
@@ -465,7 +559,7 @@ internal static class CsvPackedSales
 
         for (var i = 0; i < count; i++)
         {
-            if (i % 3 == 0)
+            if (columns is null && i % 3 == 0)
             {
                 if (group != 0)
                 {
@@ -485,23 +579,22 @@ internal static class CsvPackedSales
                 available -= width;
             }
 
-            var code = (ulong)(group % radix);
-            group /= radix;
-
-            var priceOffset = Take(ref code, priceRange);
-            var manager = Take(
-                ref code, dictionaries[3].Length);
-            var quantity = Take(
-                ref code, dictionaries[2].Length);
-            var product = Take(
-                ref code, dictionaries[1].Length);
-            var city = Take(
-                ref code, dictionaries[0].Length);
-            var gap = Take(ref code, gapRange);
-
-            if (code != 0 || (i == 0 && gap != 0))
+            int priceOffset, manager, quantity, product, city, gap;
+            if (columns != null)
             {
-                throw Invalid();
+                (gap, city, product, quantity, priceOffset, manager) = columns[i];
+            }
+            else
+            {
+                var code = (ulong)(group % radix);
+                group /= radix;
+                priceOffset = Take(ref code, priceRange);
+                manager = Take(ref code, dictionaries[3].Length);
+                quantity = Take(ref code, dictionaries[2].Length);
+                product = Take(ref code, dictionaries[1].Length);
+                city = Take(ref code, dictionaries[0].Length);
+                gap = Take(ref code, gapRange);
+                if (code != 0 || (i == 0 && gap != 0)) throw Invalid();
             }
 
             if (i > 0)

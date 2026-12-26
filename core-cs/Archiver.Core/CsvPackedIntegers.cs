@@ -106,8 +106,11 @@ internal static class CsvPackedIntegers
             if (row != numbers.Length)
             {
                 body = saved;
-                if (!allowDictionary || !WriteDictionary(writer, ref body, numbers, maxPayloadLength))
+                if (!allowDictionary) return null;
+                if (!TryWriteDecimal(writer, ref body, numbers) &&
+                    !WriteDictionary(writer, ref body, numbers, maxPayloadLength))
                     return null;
+                if (output.Length >= maxPayloadLength) return null;
                 usesCycles = true;
                 continue;
             }
@@ -169,6 +172,11 @@ internal static class CsvPackedIntegers
             expanded[position++] = (byte)'\n';
 
             var flags = reader.ReadByte();
+            if ((flags & ~3) == DecimalFlag && allowCycles)
+            {
+                ReadDecimal(reader, numbers, flags, expanded, ref position);
+                continue;
+            }
             if (flags == DictionaryFlag && allowCycles)
             {
                 if (2L * expandedLength + sizeof(int) * (fields + rows) + (5L << 20) > budget)
@@ -234,6 +242,114 @@ internal static class CsvPackedIntegers
 
     private const byte SeriesFlag = 64;
     private const byte DictionaryFlag = 128;
+    private const byte DecimalFlag = 144;
+
+    // Масштаб одинаков во всём столбце. Не используем float, чтобы не потерять копейки.
+    private static bool TryWriteDecimal(BinaryWriter writer, ref ReadOnlySpan<byte> body, uint[] numbers)
+    {
+        if (numbers.Length > 524288) return false;
+        var probe = body;
+        int scale = 0;
+        byte flags = DecimalFlag;
+        for (int i = 0; i < numbers.Length; i++)
+        {
+            var field = ReadField(ref probe);
+            bool cr = field.EndsWith("\r"u8);
+            if (i == 0 && cr) flags |= 1;
+            if (i == numbers.Length - 1)
+            {
+                if (cr) flags |= 2;
+            }
+            else if (cr != ((flags & 1) != 0)) return false;
+            if (cr) field = field[..^1];
+            bool negative = field.StartsWith("-"u8);
+            if (negative) field = field[1..];
+            int point = field.IndexOf((byte)'.');
+            if (point < 1 || field.Length > 11 || (point > 1 && field[0] == '0')) return false;
+            if (i == 0) scale = field.Length - point - 1;
+            if (scale is < 1 or > 9 || field.Length - point - 1 != scale) return false;
+            long value = 0;
+            for (int j = 0; j < field.Length; j++)
+            {
+                if (j == point) continue;
+                if (field[j] is < 48 or > 57) return false;
+                value = value * 10 + field[j] - '0';
+            }
+            if (negative && value == 0) return false;
+            if (negative) value = -value;
+            if (value is < int.MinValue or > int.MaxValue) return false;
+            numbers[i] = (uint)(value - int.MinValue);
+        }
+
+        using var together = new MemoryStream();
+        using var first = new BinaryWriter(together);
+        CsvIntegerColumn.Write(first, numbers);
+        // Если дробные части повторяются по циклу, их выгоднее хранить отдельно.
+        uint factor = PowerOfTen(scale);
+        var fraction = new uint[numbers.Length];
+        for (int i = 0; i < numbers.Length; i++)
+        {
+            fraction[i] = numbers[i] % factor;
+            numbers[i] /= factor;
+        }
+        using var split = new MemoryStream();
+        using var second = new BinaryWriter(split);
+        CsvIntegerColumn.Write(second, numbers);
+        CsvIntegerColumn.Write(second, fraction);
+        bool separate = split.Length < together.Length;
+        var best = separate ? split : together;
+        writer.Write(flags);
+        writer.Write((byte)(scale | (separate ? 128 : 0)));
+        writer.Write(best.GetBuffer().AsSpan(0, (int)best.Length));
+        body = probe;
+        return true;
+    }
+
+    private static uint PowerOfTen(int digits)
+    {
+        uint factor = 1;
+        for (int i = 0; i < digits; i++) factor *= 10;
+        return factor;
+    }
+
+    private static void ReadDecimal(BinaryReader reader, uint[] numbers, byte flags,
+        Span<byte> expanded, ref int position)
+    {
+        int format = reader.ReadByte();
+        int scale = format & 127;
+        if (scale is < 1 or > 9 || numbers.Length > 524288)
+            throw new InvalidDataException("Неверный масштаб десятичного столбца");
+        CsvIntegerColumn.Read(reader, numbers, true);
+        if ((format & 128) != 0)
+        {
+            uint factor = PowerOfTen(scale);
+            var fraction = new uint[numbers.Length];
+            CsvIntegerColumn.Read(reader, fraction, true);
+            for (int i = 0; i < numbers.Length; i++)
+            {
+                if (fraction[i] >= factor) throw new InvalidDataException("Неверная дробная часть");
+                numbers[i] = checked(numbers[i] * factor + fraction[i]);
+            }
+        }
+        Span<byte> digits = stackalloc byte[10];
+        var digitsFormat = new System.Buffers.StandardFormat('D', (byte)(scale + 1));
+        for (int i = 0; i < numbers.Length; i++)
+        {
+            long value = (long)numbers[i] + int.MinValue;
+            bool cr = (flags & (i == numbers.Length - 1 ? 2 : 1)) != 0;
+            if (!Utf8Formatter.TryFormat(Math.Abs(value), digits, out int n, digitsFormat) ||
+                n + 2 + (value < 0 ? 1 : 0) + (cr ? 1 : 0) > expanded.Length - position)
+                throw new InvalidDataException("Десятичный столбец превышает размер таблицы");
+            if (value < 0) expanded[position++] = (byte)'-';
+            digits[..(n - scale)].CopyTo(expanded[position..]);
+            position += n - scale;
+            expanded[position++] = (byte)'.';
+            digits.Slice(n - scale, scale).CopyTo(expanded[position..]);
+            position += scale;
+            if (cr) expanded[position++] = (byte)'\r';
+            expanded[position++] = (byte)'\n';
+        }
+    }
     private const int MaxEntries = 4096, MaxField = 1024;
 
     private static bool WriteDictionary(BinaryWriter writer, ref ReadOnlySpan<byte> body,
